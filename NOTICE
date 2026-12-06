@@ -1,0 +1,18 @@
+# Third-party notices
+
+## Paseo Plugin SDK
+
+Built for [Paseo](https://paseo.sh) using `@getpaseo/plugin` (Apache-2.0).
+
+## Bundled libraries
+
+- [qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator), MIT, copyright 2009 Kazuhiko Arase. Vendored at `server/vendor/qrcode-generator.cjs` so the plugin carries zero external runtime npm dependencies.
+
+## Reference inspiration
+
+- [liuzq1103/magpie-page-token-widget](https://github.com/liuzq1103/magpie-page-token-widget), MIT, copyright 2026 liuzq1103. Original iPhone Scriptable widget layout, pairing token flow, and network safety rules adapted and rewritten for Paseo.
+- [matchy233/paseo-token-tally](https://github.com/matchy233/paseo-token-tally): reviewed for Paseo local transcript scanning patterns across Claude, Codex, Antigravity, OpenCode, and Pi.
+
+## Runtime applications
+
+Scriptable, Tailscale, and GitHub Gists are separate applications/services with their own licenses and terms. Tailscale is optional and only used in Tailscale direct mode.

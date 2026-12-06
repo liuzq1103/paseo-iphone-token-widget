@@ -1,0 +1,37 @@
+import { defineSettings } from "@getpaseo/plugin";
+import { z } from "zod";
+import { CloudProviderSchema, ConnectionModeSchema, RefreshStrategySchema, WidgetModeSchema } from "./types";
+
+export const DEFAULT_DIRECT_PORT = 8792;
+export const DEFAULT_GIST_FILENAME = "paseo-usage-snapshot.json";
+
+export const WidgetSettingsSchema = z.object({
+  connectionMode: ConnectionModeSchema.default("tailscale"),
+  directPort: z.number().int().min(1024).max(65535).default(DEFAULT_DIRECT_PORT),
+  lanAddress: z.string().default(""),
+  customExternalUrl: z.string().default(""),
+  refreshStrategy: RefreshStrategySchema.default("smart"),
+  widgetMode: WidgetModeSchema.default("remaining"),
+  widgetCard: z.string().default(""),
+  subscriptions: z.array(z.string()).default(["*"]),
+  subscriptionHidden: z.array(z.string()).default([]),
+  subscriptionOrder: z.array(z.string()).default([]),
+  names: z.record(z.string(), z.string()).default({}),
+  cloudEnabled: z.boolean().default(false),
+  cloudProvider: CloudProviderSchema.default("github-gist"),
+  gistId: z.string().default(""),
+  gistFileName: z.string().default(DEFAULT_GIST_FILENAME),
+  webhookPushUrl: z.string().default(""),
+  webhookPullUrl: z.string().default(""),
+  webhookMethod: z.enum(["POST", "PUT"]).default("POST"),
+  cloudPushIntervalSec: z.number().int().min(60).max(3600).default(180),
+});
+
+export type WidgetSettings = z.infer<typeof WidgetSettingsSchema>;
+
+export const widgetSettings = defineSettings({
+  id: "widget",
+  scope: "host",
+  version: 1,
+  schema: WidgetSettingsSchema,
+});

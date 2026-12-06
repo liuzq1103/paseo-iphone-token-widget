@@ -1,0 +1,56 @@
+{
+  "name": "paseo-iphone-token-widget",
+  "version": "1.0.0",
+  "description": "Pair iPhone Scriptable home screen widgets with Paseo subscription quotas and local token usage via Tailscale, LAN, or optional cloud snapshots.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/liuzq1103/paseo-iphone-token-widget.git"
+  },
+  "keywords": [
+    "paseo",
+    "paseo-plugin",
+    "iphone",
+    "scriptable",
+    "widget",
+    "tailscale",
+    "quota",
+    "tokens"
+  ],
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "OVERVIEW.*.md",
+    "README.md",
+    "README.en.md",
+    "LICENSE",
+    "NOTICE",
+    "index.client.ts",
+    "index.client.tsx",
+    "index.server.ts",
+    "index.server.tsx",
+    "client/",
+    "server/",
+    "shared/",
+    "scriptable/",
+    "assets/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "node scripts/lint.mjs",
+    "test": "node --import tsx --test \"test/*.test.ts\"",
+    "build": "npm run typecheck && npm run lint && npm test"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.19.1",
+    "@tanstack/react-query": "^5.90.11",
+    "@types/node": "^24.10.1",
+    "@types/react": "~19.2.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.3",
+    "zod": "^4.4.3"
+  }
+}

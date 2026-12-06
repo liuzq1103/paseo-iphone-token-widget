@@ -1,0 +1,18 @@
+{
+  "id": "iphone-token-widget",
+  "name": "iPhone Token Widget",
+  "description": "Pair iPhone Scriptable home screen widgets with Paseo subscription quotas and local token usage via Tailscale, LAN, or optional cloud snapshots.",
+  "icon": "assets/icon.png",
+  "media": [
+    "assets/preview.png"
+  ],
+  "translations": {
+    "zh-CN": {
+      "name": "iPhone 额度小组件",
+      "description": "将 Paseo 订阅配额与本地真实 Token 用量同步到 iPhone Scriptable 桌面小组件，支持 Tailscale/局域网扫码直连与无 Tailscale 云端快照兜底。"
+    }
+  },
+  "requirements": {
+    "paseo": ">=0.19.1"
+  }
+}
