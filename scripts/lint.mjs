@@ -176,6 +176,65 @@ for (const name of rootFiles) {
   }
 }
 
+// 7. Runtime boundary bare-import allowlist (devDependencies like @getpaseo/client are unavailable during clean Paseo install)
+const SERVER_ALLOWED_BARE_IMPORTS = new Set([
+  "@getpaseo/plugin",
+  "@getpaseo/plugin/server",
+  "zod",
+]);
+const CLIENT_ALLOWED_BARE_IMPORTS = new Set([
+  "@getpaseo/plugin",
+  "@getpaseo/plugin/client",
+  "@getpaseo/plugin/client/ui",
+  "react",
+  "react-native",
+  "@tanstack/react-query",
+  "zod",
+]);
+
+function extractStaticModuleSpecifiers(sourceText) {
+  // Strip comments so examples in comments do not trigger false positives
+  const withoutComments = sourceText
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/(^|[^\S\r\n])\/\/.*$/gm, "");
+  const specifiers = [];
+  const patterns = [
+    /(?:^|\r?\n)\s*(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\bfrom\s+)?["']([^"']+)["']/g,
+    /\brequire\(\s*["']([^"']+)["']\s*\)/g,
+  ];
+  for (const re of patterns) {
+    let match;
+    while ((match = re.exec(withoutComments)) !== null) {
+      specifiers.push(match[1]);
+    }
+  }
+  return specifiers;
+}
+
+function checkImportBoundary(files, allowedBare, scopeLabel, allowNodeBuiltins) {
+  for (const file of files) {
+    const text = readFileSync(file, "utf8");
+    const specifiers = extractStaticModuleSpecifiers(text);
+    for (const spec of specifiers) {
+      if (spec.startsWith("./") || spec.startsWith("../")) continue;
+      if (allowNodeBuiltins && spec.startsWith("node:")) continue;
+      if (allowedBare.has(spec)) continue;
+      fail(
+        `Disallowed ${scopeLabel} import "${spec}" in ${path.relative(ROOT, file)} (only relative${allowNodeBuiltins ? ", node:*" : ""}, and Paseo host boundary modules are allowed)`,
+      );
+    }
+  }
+}
+
+const serverBoundaryFiles = [
+  path.join(ROOT, "index.server.ts"),
+  ...walkFiles(path.join(ROOT, "server"), (f) => /\.(ts|tsx|js|jsx)$/.test(f)),
+  ...walkFiles(path.join(ROOT, "shared"), (f) => /\.(ts|tsx|js|jsx)$/.test(f)),
+].filter((f) => existsSync(f));
+
+checkImportBoundary(serverBoundaryFiles, SERVER_ALLOWED_BARE_IMPORTS, "server/shared", true);
+checkImportBoundary(clientFiles, CLIENT_ALLOWED_BARE_IMPORTS, "client", false);
+
 if (errors.length > 0) {
   console.error("Lint checks failed:\n" + errors.map((e) => `  - ${e}`).join("\n"));
   process.exit(1);

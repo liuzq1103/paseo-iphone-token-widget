@@ -35,7 +35,7 @@ If you run a local proxy (e.g., `HTTP_PROXY=http://127.0.0.1:7890`) on Windows, 
 Install directly from GitHub:
 
 ```bash
-paseo plugin add git:liuzq1103/paseo-iphone-token-widget --ref v1.4.0
+paseo plugin add git:liuzq1103/paseo-iphone-token-widget --ref v1.4.1
 ```
 
 Or via npm once published:

@@ -1,4 +1,3 @@
-import type { PaseoApi } from "@getpaseo/client";
 import os from "node:os";
 import type {
   DisplayOptions,
@@ -13,6 +12,7 @@ import {
   fetchExternalQuotaFeed,
   fetchPaseoQuotas,
   mergeQuotaCards,
+  type PaseoServerApi,
   type QuotaFetchResult,
 } from "./quotas";
 import { readJsonFile, writeAtomicJson, type StoredSecrets } from "./state";
@@ -41,12 +41,12 @@ interface StoredSnapshot {
 export interface CollectorDeps {
   snapshotFile: string;
   tokenCacheFile: string;
-  getPaseoApi: () => PaseoApi | null;
+  getPaseoApi: () => PaseoServerApi | null;
   getSettings: () => WidgetSettings;
   getSecrets?: () => StoredSecrets;
   hostLabel?: string;
   fetchQuotas?: (
-    paseo: PaseoApi | null,
+    paseo: PaseoServerApi | null,
     nowMs: number,
     options?: { forceRefresh?: boolean },
   ) => Promise<QuotaFetchResult>;

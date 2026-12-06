@@ -1,4 +1,3 @@
-import type { PaseoApi } from "@getpaseo/client";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import os from "node:os";
 import path from "node:path";
@@ -17,7 +16,7 @@ import { CloudSnapshotPusher, buildCloudStatus } from "./server/cloudPush";
 import { UsageCollector, displayFromSettings, orderAllCards } from "./server/collector";
 import { DirectHttpController } from "./server/httpServer";
 import { renderQrSvg } from "./server/qr";
-import { fetchExternalQuotaFeed } from "./server/quotas";
+import { fetchExternalQuotaFeed, type PaseoServerApi } from "./server/quotas";
 import {
   addDevice,
   deleteDevice,
@@ -46,7 +45,7 @@ export default function contribute(server: PluginServerContext) {
   const tokenCacheFile = path.join(dataDir, "token-cache.json");
 
   let activeSettings: WidgetSettings = WidgetSettingsSchema.parse({});
-  let daemonApi: PaseoApi | null = null;
+  let daemonApi: PaseoServerApi | null = null;
   let state: PluginPersistedState | null = null;
   let tailnet: TailscaleDetection = {
     installed: false,
@@ -136,7 +135,7 @@ export default function contribute(server: PluginServerContext) {
     getOverview: () => collector.projectOverview(),
   });
 
-  const capturePaseo = (paseo: PaseoApi | null | undefined) => {
+  const capturePaseo = (paseo: PaseoServerApi | null | undefined) => {
     if (paseo && !daemonApi) {
       daemonApi = paseo;
     }
@@ -451,7 +450,7 @@ export default function contribute(server: PluginServerContext) {
           return {
             ok: true,
             latencyMs: Date.now() - startedAt,
-            detail: `${probeUrl} -> ${json.service || "ok"} (v${json.version || "1.4.0"})`,
+            detail: `${probeUrl} -> ${json.service || "ok"} (v${json.version || "1.4.1"})`,
           };
         } finally {
           clearTimeout(timer);

@@ -432,7 +432,7 @@ export class DirectHttpController {
         {
           ok: true,
           service: SERVICE_NAME,
-          version: "1.4.0",
+          version: "1.4.1",
           port: this.boundPort,
           listenHost: this.boundHost,
           tailscaleConnected: this.deps.getTailnet().connected,

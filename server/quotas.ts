@@ -1,10 +1,11 @@
-import type { PaseoApi } from "@getpaseo/client";
-import { execCommand } from "@getpaseo/plugin/server";
+import { execCommand, type PluginHandlerContext } from "@getpaseo/plugin/server";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import type { CardOrigin, QuotaWindow, SourcePreference, SubscriptionCard, UsageTone } from "../shared/types";
 import { checkQuotaFeedUrl, isLoopbackIPv4, plainHost } from "./network";
+
+export type PaseoServerApi = PluginHandlerContext["paseo"];
 
 const ProviderUsageWindowSchema = z.object({
   id: z.string(),
@@ -517,7 +518,7 @@ export function resolvePaseoBinary(env: NodeJS.ProcessEnv = process.env): string
 }
 
 export async function fetchPaseoQuotas(
-  paseo: PaseoApi | null,
+  paseo: PaseoServerApi | null,
   nowMs = Date.now(),
   options: { forceRefresh?: boolean } = {},
 ): Promise<QuotaFetchResult> {
