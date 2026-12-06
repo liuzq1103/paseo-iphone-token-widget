@@ -1,6 +1,6 @@
 {
   "name": "paseo-iphone-token-widget",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Pair iPhone Scriptable home screen widgets with Paseo subscription quotas and local token usage via Tailscale, LAN, or optional cloud snapshots.",
   "type": "module",
   "license": "MIT",

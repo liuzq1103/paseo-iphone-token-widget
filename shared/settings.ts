@@ -26,7 +26,6 @@ export const WidgetSettingsSchema = z.object({
   webhookMethod: z.enum(["POST", "PUT"]).default("POST"),
   cloudPushIntervalSec: z.number().int().min(60).max(3600).default(180),
   extraQuotaUrl: z.string().default(""),
-  zhipuRegion: z.enum(["disabled", "bigmodel-cn", "z-ai"]).default("disabled"),
 });
 
 export type WidgetSettings = z.infer<typeof WidgetSettingsSchema>;

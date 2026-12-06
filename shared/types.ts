@@ -49,7 +49,7 @@ export const CardTodayUsageSchema = z.object({
 });
 export type CardTodayUsage = z.infer<typeof CardTodayUsageSchema>;
 
-export const CardOriginSchema = z.enum(["paseo", "extra-feed", "zhipu"]);
+export const CardOriginSchema = z.enum(["paseo", "extra-feed"]);
 export type CardOrigin = z.infer<typeof CardOriginSchema>;
 
 export const SubscriptionCardSchema = z.object({
@@ -199,9 +199,6 @@ export const ExtraQuotaStatusSchema = z.object({
   hasExtraFeedToken: z.boolean(),
   extraFeedError: z.string(),
   extraFeedCount: z.number(),
-  zhipuRegion: z.enum(["disabled", "bigmodel-cn", "z-ai"]),
-  hasZhipuKey: z.boolean(),
-  zhipuError: z.string(),
 });
 export type ExtraQuotaStatus = z.infer<typeof ExtraQuotaStatusSchema>;
 

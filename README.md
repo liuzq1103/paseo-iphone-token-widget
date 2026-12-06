@@ -17,8 +17,8 @@
   - 优先读取 Paseo 守护进程配额，点「刷新订阅 / 刷新数据」强制调用 `paseo usage ls --refresh --json` 重新向各厂商拉取。
   - 原生兼容 [`kogekiplay/paseo-magpie`](https://github.com/kogekiplay/paseo-magpie) 等多供应商 Paseo UsageSource 插件输出的中文时段（`5 小时` / `7 天` / `每周`）与多账号 / 聚合卡（如 `Zhipu GLM`、`ChatGPT · alice`、`ChatGPT · 总额度`），并能自动用健康的多供应商账号救回失败的内置卡片。
   - 当某个订阅临时报错（例如 `fetch failed`）时，自动保留该卡片最近一次有效的配额窗口并标灰「上次缓存」，避免手机桌面突然变白。
-- **可选补充配额源（中转转发 / 智谱直连，默认关闭）**：
-  - 若不想安装其他网关插件，也可以在「插件设置 → 补充配额源」直接填入本地/HTTPS 外部 JSON 配额源 URL 或 **智谱 GLM / Z.ai 直连 API Key**，把 Claude 等渠道下通过转发使用的智谱 Coding Plan 额度一并同步到 iPhone。
+- **可选外部只读配额 JSON 源（默认关闭）**：
+  - 如暂未安装多供应商 Paseo UsageSource 插件，也可在「插件设置 → 外部配额 JSON 源」填入只读配额接口或含 `/quotas` 目录的本地 API 根路径（本机优先使用 `http://127.0.0.1:<端口>/v1`，若填非本机 IP 遇 401 可填写 Bearer Token）。本插件不存储任何上游厂商的私密 API Key。
 - **本地真实 Token 增量统计**：增量扫描 Claude Code、Codex CLI、Antigravity、Pi 与 OMP 本地会话日志，输出今日 / 近 7 日 Token 总量、缓存命中率与模型排行。
 - **安全的 iPhone 双模式连接（兼顾有/无 Tailscale 用户）**：
   - **主模式 · Tailscale / 局域网 / 自定义 HTTPS 直连**：默认端口 `8792`，10 分钟一次性扫码配对链路 `/p/<code>` + 按设备 SHA-256 隔离的只读 Bearer 令牌。两个 Scriptable 脚本均随插件源码直接分发，`SetupUsageWidget.js` 仅验证 JSON 与写入 Keychain，**绝不经局域网明文 HTTP 下载可执行脚本**。
@@ -29,8 +29,8 @@
 ### 1. 如何查看通过中转网关（如在 Claude 下接入智谱 GLM）使用的配额？
 
 有两种做法，任选其一：
-1. **推荐（Paseo 原生生态联动）**：在 Paseo 中同时安装 [`kogekiplay/paseo-magpie`](https://github.com/kogekiplay/paseo-magpie)，由它向 Paseo 原生注册 `Zhipu GLM`、`MiniMax (China)` 及多账号 ChatGPT 配额并展示每轮真实路由；本插件升级后可自动识别其中文时间窗口、账号卡与「总额度」卡并同步至 iPhone，无需重复配置。
-2. **仅使用本插件**：打开本插件右上角 **「插件设置 → 补充配额源」**，开启「智谱 GLM / Z.ai 直连配额」并填入 API Key，或配置本地/HTTPS 外部配额 JSON 源，效果完全一致。
+1. **推荐（Paseo 原生生态联动）**：在 Paseo 中同时安装 [`kogekiplay/paseo-magpie`](https://github.com/kogekiplay/paseo-magpie)，由它向 Paseo 原生注册 `Zhipu GLM`、`MiniMax (China)` 及多账号 ChatGPT 配额并展示每轮真实路由；本插件可自动识别其中文时间窗口、账号卡与「总额度」卡并同步至 iPhone，无需重复配置。
+2. **仅使用本插件（只读 JSON 源）**：若网关服务在本机导出了配额 JSON（如本地 `3425` 端口），可在 **「插件设置 → 外部配额 JSON 源」** 填入 `http://127.0.0.1:3425/v1`（插件会自动发现同源 `/quotas` 接口）并点击 **保存并测试**；若填写 Tailscale/局域网 IP 遇到 `HTTP 401`，请改为 `127.0.0.1` 本机地址或填写 Bearer Token。本插件绝不收集模型厂商的私密 API Key。
 
 ### 2. 为什么 Codex 等外网订阅有时会在 Paseo 报 `fetch failed`？
 
@@ -41,7 +41,7 @@
 通过 Git 安装指定版本（推荐）：
 
 ```bash
-paseo plugin add git:liuzq1103/paseo-iphone-token-widget --ref v1.1.0
+paseo plugin add git:liuzq1103/paseo-iphone-token-widget --ref v1.2.0
 ```
 
 或在本地开发调试时直接安装工作区目录：
@@ -62,10 +62,8 @@ paseo plugin install /path/to/paseo-iphone-token-widget
 
 ### 方案 B：无 Tailscale 兜底（GitHub Secret Gist 未列出链接 / 自定义 HTTPS Webhook）
 
-1. 在插件右上角进入 **「插件设置」**，将连接模式设为 **云端快照** 并启用定时推送，选择：
-   - **GitHub Secret Gist（未列出链接）**：提供带 `gist` 权限的 PAT；请注意 Secret Gist 凭链接即可读（快照本身已脱敏去除邮箱与主机名）。
-   - **自定义 HTTPS Webhook**：填入你的 HTTPS 推/拉端点与 Bearer Token（支持严格只读鉴权）。
-2. 点击 **立即推送快照** 和 **测试云端拉取** 验证通过。
+1. 在插件主页面左侧直接将连接模式切为 **云端快照**，就地开启定时推送并选择存储方式（**GitHub Secret Gist** 或 **自定义 HTTPS Webhook**），填写 Gist ID / Webhook URL 并保存；再到右上角 **「插件设置 → 云端快照凭据」** 填入 GitHub PAT（`gist` 权限）或 Webhook Bearer Token（仅以 `0600` 保存在本机）。请注意 GitHub Secret Gist 为未列出链接，凭链接即可读脱敏快照 JSON；高敏感场景推荐带 Pull Token 的 Webhook。
+2. 回到主页面点击 **立即推送快照** 和 **测试云端拉取** 验证通过，扫码页即自动生成云端配对二维码。
 3. 在插件主页点击 **复制 `UsageWidget.js` (含当前配置)** 粘贴到 Scriptable（或运行 `SetupUsageWidget` 写入 Keychain），桌面添加组件即可使用。
 
 ## Scriptable 小组件参数覆盖（可选）

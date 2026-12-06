@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   extractAccountName,
+  fetchExternalQuotaFeed,
   mergeQuotaCards,
   normalizeCliUsageReports,
   normalizeExternalQuotaFeed,
   normalizeSdkUsageResponse,
-  normalizeZhipuQuotaResponse,
 } from "../server/quotas";
 
 test("extractAccountName strips @domain and sanitizes account labels", () => {
@@ -174,30 +174,72 @@ test("normalizeExternalQuotaFeed parses generic gateway quota lists and strips e
   assert.equal(cards[1].windows[0].remainingPercent, 90);
 });
 
-test("normalizeZhipuQuotaResponse maps BigModel token and MCP windows", () => {
-  const nowMs = Date.parse("2026-12-06T12:00:00.000Z");
-  const card = normalizeZhipuQuotaResponse(
-    {
-      data: {
-        limits: [
-          { type: "TOKENS_LIMIT", unit: 3, number: 5, percentage: 18, nextResetTime: nowMs + 3600_000 },
-          { type: "TOKENS_LIMIT", unit: 6, number: 7, percentage: 64, nextResetTime: nowMs + 86_400_000 },
-          { type: "TIME_LIMIT", unit: 5, number: 1, percentage: 2 },
+test("fetchExternalQuotaFeed discovers same-origin /quotas from API index, explains 401 on non-loopback, and rejects non-quota JSON", async () => {
+  const seenUrls: string[] = [];
+  const seenAuth: Array<string | null> = [];
+  const discoveryFetcher: typeof fetch = async (input, init) => {
+    const url = String(input);
+    seenUrls.push(url);
+    const headers = init?.headers as Record<string, string> | undefined;
+    seenAuth.push(headers?.Authorization ?? null);
+    if (url.endsWith("/v1")) {
+      return new Response(
+        JSON.stringify({
+          apis: ["/v1/chat/completions", "/v1/gateway/quotas"],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        data: [
+          {
+            provider: "zhipu",
+            name: "Zhipu GLM",
+            plan: "max",
+            windows: [{ name: "5 hours", used: 15, remaining: 85 }],
+          },
         ],
-      },
-    },
-    nowMs,
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  };
+
+  const cards = await fetchExternalQuotaFeed(
+    "http://127.0.0.1:3425/v1",
+    "secret-tok",
+    discoveryFetcher,
+    Date.parse("2026-12-06T12:00:00.000Z"),
   );
-  assert.ok(card);
-  assert.equal(card.id, "glm");
-  assert.equal(card.origin, "zhipu");
-  assert.deepEqual(
-    card.windows.map((w) => [w.label, w.remainingPercent]),
-    [
-      ["5h", 82],
-      ["MCP", 98],
-      ["7d", 36],
-    ],
+  assert.deepEqual(seenUrls, [
+    "http://127.0.0.1:3425/v1",
+    "http://127.0.0.1:3425/v1/gateway/quotas",
+  ]);
+  assert.deepEqual(seenAuth, ["Bearer secret-tok", "Bearer secret-tok"]);
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].id, "glm");
+  assert.equal(cards[0].windows[0].remainingPercent, 85);
+
+  const authFailFetcher: typeof fetch = async () =>
+    new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+  await assert.rejects(
+    () => fetchExternalQuotaFeed("http://100.83.33.80:3425/v1", undefined, authFailFetcher),
+    (err: Error) => {
+      assert.match(err.message, /HTTP 401/);
+      assert.match(err.message, /http:\/\/127\.0\.0\.1:3425\/v1/);
+      assert.match(err.message, /Bearer Token/);
+      return true;
+    },
+  );
+
+  const nonQuotaFetcher: typeof fetch = async () =>
+    new Response(JSON.stringify({ ok: true, status: "healthy" }), { status: 200 });
+  await assert.rejects(
+    () => fetchExternalQuotaFeed("http://127.0.0.1:3425/v1/status", undefined, nonQuotaFetcher),
+    (err: Error) => {
+      assert.match(err.message, /不含配额列表/);
+      return true;
+    },
   );
 });
 

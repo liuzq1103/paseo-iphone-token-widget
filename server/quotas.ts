@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import type { CardOrigin, QuotaWindow, SubscriptionCard, UsageTone } from "../shared/types";
-import { checkQuotaFeedUrl } from "./network";
+import { checkQuotaFeedUrl, isLoopbackIPv4, plainHost } from "./network";
 
 const ProviderUsageWindowSchema = z.object({
   id: z.string(),
@@ -554,6 +554,17 @@ function finiteNum(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  const host = plainHost(hostname);
+  return (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    isLoopbackIPv4(host) ||
+    host === "::1" ||
+    host === "::ffff:127.0.0.1"
+  );
+}
+
 async function fetchJsonWithTimeout(
   fetcher: typeof fetch,
   url: string,
@@ -565,12 +576,65 @@ async function fetchJsonWithTimeout(
   try {
     const res = await fetcher(url, { method: "GET", headers, signal: controller.signal });
     if (!res.ok) {
+      if (res.status === 401 || res.status === 403) {
+        try {
+          const parsed = new URL(url);
+          if (!isLoopbackHost(parsed.hostname)) {
+            const portPart = parsed.port ? `:${parsed.port}` : "";
+            const loopbackHint = `http://127.0.0.1${portPart}${parsed.pathname}${parsed.search}`;
+            throw new Error(
+              `HTTP ${res.status}: 非本机地址需要 Bearer Token 鉴权；若服务运行在本机，请改填 ${loopbackHint} 或填写 Bearer Token。`,
+            );
+          }
+        } catch (err) {
+          if (err instanceof Error && err.message.startsWith("HTTP ")) throw err;
+        }
+        throw new Error(`HTTP ${res.status}: 接口需要鉴权，请填写 Bearer Token。`);
+      }
       throw new Error(`HTTP ${res.status}`);
     }
-    return await res.json();
+    const text = await res.text();
+    try {
+      return JSON.parse(text) as unknown;
+    } catch {
+      throw new Error("接口返回内容不是合法的 JSON（请确认路径指向配额 JSON 接口，而不是网页）。");
+    }
   } finally {
     clearTimeout(timer);
   }
+}
+
+function hasQuotaListPayload(raw: unknown): boolean {
+  if (Array.isArray(raw)) return true;
+  if (!raw || typeof raw !== "object") return false;
+  const root = raw as Record<string, unknown>;
+  return Array.isArray(root.data) || Array.isArray(root.subscriptions) || Array.isArray(root.providers);
+}
+
+function discoverSameOriginQuotaUrl(raw: unknown, baseUrl: string): string | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const apis = (raw as Record<string, unknown>).apis;
+  if (!Array.isArray(apis)) return null;
+  let base: URL;
+  try {
+    base = new URL(baseUrl);
+  } catch {
+    return null;
+  }
+  for (const entry of apis) {
+    if (typeof entry !== "string") continue;
+    if (!entry.startsWith("/") || entry.includes("{") || entry.includes("}")) continue;
+    if (!/\/quotas$/i.test(entry)) continue;
+    try {
+      const candidate = new URL(entry, base);
+      if (candidate.origin === base.origin) {
+        return candidate.toString();
+      }
+    } catch {
+      // Ignore malformed candidate entry
+    }
+  }
+  return null;
 }
 
 /**
@@ -673,107 +737,19 @@ export async function fetchExternalQuotaFeed(
 
   const headers: Record<string, string> = { Accept: "application/json" };
   if (token?.trim()) headers.Authorization = `Bearer ${token.trim()}`;
-  const json = await fetchJsonWithTimeout(fetcher, checked.url, headers);
-  return normalizeExternalQuotaFeed(json, nowMs);
-}
-
-/**
- * Parses Zhipu BigModel (`open.bigmodel.cn`) / Z.ai (`api.z.ai`) monitor quota responses.
- */
-export function normalizeZhipuQuotaResponse(raw: unknown, nowMs = Date.now()): SubscriptionCard | null {
-  const root = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
-  const data = root?.data && typeof root.data === "object" ? (root.data as Record<string, unknown>) : root;
-  const limits = data && Array.isArray(data.limits) ? data.limits : [];
-
-  const windows: QuotaWindow[] = [];
-  for (let i = 0; i < limits.length; i++) {
-    const entry = limits[i];
-    if (!entry || typeof entry !== "object") continue;
-    const item = entry as Record<string, unknown>;
-    const pct = finiteNum(item.percentage ?? item.usedPct ?? item.used);
-    if (pct === null) continue;
-    const usedPct = clampPct(pct);
-    const remainingPct = clampPct(100 - usedPct);
-
-    const type = String(item.type || "").toUpperCase();
-    const unit = finiteNum(item.unit);
-    const count = finiteNum(item.number);
-    let label = "Quota";
-    if (type === "TIME_LIMIT") {
-      label = "MCP";
-    } else if (unit === 3) {
-      label = `${Math.max(1, count ?? 5)}h`;
-    } else if (unit === 6) {
-      label = `${Math.max(1, count ?? 7)}d`;
-    } else if (unit === 5) {
-      label = `${Math.max(1, count ?? 1)}d`;
-    } else if (typeof item.label === "string" && item.label.trim()) {
-      label = normalizeWindowLabel(item.label);
+  let json = await fetchJsonWithTimeout(fetcher, checked.url, headers);
+  if (!hasQuotaListPayload(json)) {
+    const discovered = discoverSameOriginQuotaUrl(json, checked.url);
+    if (discovered) {
+      json = await fetchJsonWithTimeout(fetcher, discovered, headers);
     }
-
-    let resetsAt: string | null = null;
-    const nextReset = item.nextResetTime ?? item.resetsAt;
-    if (typeof nextReset === "number" && Number.isFinite(nextReset) && nextReset > 0) {
-      resetsAt = new Date(nextReset).toISOString();
-    } else if (typeof nextReset === "string" && nextReset.trim()) {
-      const asNum = Number(nextReset);
-      if (Number.isFinite(asNum) && asNum > 1_000_000_000) {
-        resetsAt = new Date(asNum < 10_000_000_000 ? asNum * 1000 : asNum).toISOString();
-      } else {
-        resetsAt = normalizeIso(nextReset);
-      }
-    }
-
-    const expired = Boolean(resetsAt && Date.parse(resetsAt) <= nowMs);
-    windows.push({
-      id: `${type.toLowerCase() || "limit"}-${i + 1}`,
-      label,
-      remainingPercent: remainingPct,
-      usedPercent: usedPct,
-      resetsAt,
-      durationSeconds: unit === 3 ? (count ?? 5) * 3600 : unit === 6 ? (count ?? 7) * 86400 : null,
-      expired,
-      tone: usedPct >= 90 ? "danger" : usedPct >= 75 ? "warning" : "ok",
-    });
   }
-
-  if (windows.length === 0) return null;
-  windows.sort((a, b) => windowPriority(a) - windowPriority(b));
-
-  return {
-    id: "glm",
-    provider: "glm",
-    vendor: "GLM",
-    label: "GLM",
-    account: null,
-    plan: "Coding Plan",
-    status: "available",
-    origin: "zhipu",
-    error: null,
-    stale: false,
-    updatedAt: new Date(nowMs).toISOString(),
-    windows,
-    usage: null,
-  };
-}
-
-export async function fetchZhipuQuota(
-  region: "bigmodel-cn" | "z-ai",
-  apiKey: string,
-  fetcher: typeof fetch = fetch,
-  nowMs = Date.now(),
-): Promise<SubscriptionCard | null> {
-  const token = apiKey.trim();
-  if (!token) throw new Error("Zhipu / Z.ai API Key is required.");
-  const url =
-    region === "bigmodel-cn"
-      ? "https://open.bigmodel.cn/api/monitor/usage/quota/limit"
-      : "https://api.z.ai/api/monitor/usage/quota/limit";
-  const json = await fetchJsonWithTimeout(fetcher, url, {
-    Authorization: `Bearer ${token}`,
-    Accept: "application/json",
-  });
-  return normalizeZhipuQuotaResponse(json, nowMs);
+  if (!hasQuotaListPayload(json)) {
+    throw new Error(
+      "接口返回的 JSON 不含配额列表（缺少顶层数组或 data/subscriptions/providers 字段）。请填写完整的配额 JSON 路径，或指向包含 /quotas 的 API 索引路径。",
+    );
+  }
+  return normalizeExternalQuotaFeed(json, nowMs);
 }
 
 /**

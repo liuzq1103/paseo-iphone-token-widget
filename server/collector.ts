@@ -12,7 +12,6 @@ import { checkQuotaFeedUrl } from "./network";
 import {
   fetchExternalQuotaFeed,
   fetchPaseoQuotas,
-  fetchZhipuQuota,
   mergeQuotaCards,
   type QuotaFetchResult,
 } from "./quotas";
@@ -50,11 +49,6 @@ export interface CollectorDeps {
     options?: { forceRefresh?: boolean },
   ) => Promise<QuotaFetchResult>;
   fetchExtraFeed?: (url: string, token?: string, nowMs?: number) => Promise<SubscriptionCard[]>;
-  fetchZhipu?: (
-    region: "bigmodel-cn" | "z-ai",
-    apiKey: string,
-    nowMs?: number,
-  ) => Promise<SubscriptionCard | null>;
   scanTokens?: (cacheFile: string, nowMs: number) => Promise<TokenAggregationResult>;
   onUpdated?: (overview: OverviewPayload) => void;
   clock?: () => number;
@@ -174,7 +168,6 @@ export class UsageCollector {
   private tokensFailed = false;
   private extraFeedError = "";
   private extraFeedCount = 0;
-  private zhipuError = "";
   private lastAutoRetryAt = 0;
   private pending: Promise<void> | null = null;
   private lastCollectedAt = 0;
@@ -250,9 +243,6 @@ export class UsageCollector {
       hasExtraFeedToken: Boolean(secrets.extraQuotaToken?.trim()),
       extraFeedError: this.extraFeedError,
       extraFeedCount: this.extraFeedCount,
-      zhipuRegion: settings.zhipuRegion,
-      hasZhipuKey: Boolean(secrets.zhipuApiKey?.trim()),
-      zhipuError: this.zhipuError,
     };
   }
 
@@ -294,29 +284,10 @@ export class UsageCollector {
         return cards;
       };
 
-      const runZhipu = async (): Promise<SubscriptionCard[]> => {
-        if (settings.zhipuRegion === "disabled") {
-          this.zhipuError = "";
-          return [];
-        }
-        const apiKey = secrets.zhipuApiKey?.trim() || "";
-        if (!apiKey) {
-          this.zhipuError = "API Key not set";
-          return [];
-        }
-        const fn =
-          this.deps.fetchZhipu ??
-          ((reg, key, ts) => fetchZhipuQuota(reg, key, fetch, ts));
-        const card = await fn(settings.zhipuRegion, apiKey, now);
-        this.zhipuError = "";
-        return card ? [card] : [];
-      };
-
-      const [quotaRes, tokenRes, extraRes, zhipuRes] = await Promise.allSettled([
+      const [quotaRes, tokenRes, extraRes] = await Promise.allSettled([
         quotaFn(this.deps.getPaseoApi(), now, { forceRefresh: forceQuotas }),
         tokenFn(this.deps.tokenCacheFile, now),
         runExtraFeed(),
-        runZhipu(),
       ]);
 
       const supplementalCards: SubscriptionCard[] = [];
@@ -325,12 +296,6 @@ export class UsageCollector {
       } else {
         this.extraFeedError =
           extraRes.reason instanceof Error ? extraRes.reason.message : String(extraRes.reason);
-      }
-      if (zhipuRes.status === "fulfilled") {
-        supplementalCards.push(...zhipuRes.value);
-      } else {
-        this.zhipuError =
-          zhipuRes.reason instanceof Error ? zhipuRes.reason.message : String(zhipuRes.reason);
       }
 
       if (quotaRes.status === "fulfilled") {

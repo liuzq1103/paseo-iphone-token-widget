@@ -23,7 +23,7 @@ import {
   testConnectionRpc,
 } from "../shared/rpc";
 import { widgetSettings, type WidgetSettings } from "../shared/settings";
-import type { ConnectionMode, QuotaWindow, RefreshStrategy, SubscriptionCard } from "../shared/types";
+import type { CloudProvider, ConnectionMode, QuotaWindow, RefreshStrategy, SubscriptionCard } from "../shared/types";
 
 interface WidgetScreenProps extends PluginScreenProps {
   onOpenSettings?: () => void;
@@ -45,7 +45,6 @@ const REFRESH_OPTIONS: ReadonlyArray<{ value: RefreshStrategy; label: string }> 
 
 const ORIGIN_BADGE: Record<string, string> = {
   "extra-feed": "外部配额源",
-  zhipu: "智谱直连",
 };
 
 function compactNumber(val: number | null | undefined): string {
@@ -92,6 +91,11 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
   const [manualToken, setManualToken] = useState<string>("");
   const [testBanner, setTestBanner] = useState<{ ok: boolean; text: string } | null>(null);
   const [saveNote, setSaveNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const [customUrlDraft, setCustomUrlDraft] = useState<string | null>(null);
+  const [gistIdDraft, setGistIdDraft] = useState<string | null>(null);
+  const [gistFileDraft, setGistFileDraft] = useState<string | null>(null);
+  const [webhookPushDraft, setWebhookPushDraft] = useState<string | null>(null);
+  const [webhookPullDraft, setWebhookPullDraft] = useState<string | null>(null);
   const [nameDrafts, setNameDrafts] = useState<Record<string, string>>({});
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragHoverIndex, setDragHoverIndex] = useState<number | null>(null);
@@ -504,24 +508,37 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
   );
 
   const data = statusQuery.data;
-  const activeMode: ConnectionMode =
-    settings.status === "ready" ? settings.values.connectionMode : "tailscale";
+  const readyValues = settings.status === "ready" ? settings.values : null;
+  const activeMode: ConnectionMode = readyValues?.connectionMode || "tailscale";
+  const directPort = readyValues?.directPort ?? data?.direct.port ?? 8792;
+  const lanAddress = readyValues?.lanAddress ?? "";
+  const effectiveCustomUrl = customUrlDraft ?? (readyValues?.customExternalUrl || "");
+  const cloudEnabled = readyValues ? readyValues.cloudEnabled : Boolean(data?.cloud.enabled);
+  const cloudProvider: CloudProvider =
+    readyValues?.cloudProvider || data?.cloud.provider || "github-gist";
+  const cloudPushIntervalSec =
+    readyValues?.cloudPushIntervalSec ?? data?.cloud.pushIntervalSec ?? 180;
+  const webhookMethod: "POST" | "PUT" = readyValues?.webhookMethod || "POST";
+  const effectiveGistId =
+    gistIdDraft ?? (readyValues?.gistId || data?.cloud.gistId || "");
+  const effectiveGistFile =
+    gistFileDraft ?? (readyValues?.gistFileName || data?.cloud.gistFileName || "paseo-usage-snapshot.json");
+  const effectiveWebhookPush =
+    webhookPushDraft ?? (readyValues?.webhookPushUrl || data?.cloud.webhookPushUrl || "");
+  const effectiveWebhookPull =
+    webhookPullDraft ?? (readyValues?.webhookPullUrl || data?.cloud.webhookPullUrl || "");
   const widgetMode =
-    settings.status === "ready" ? settings.values.widgetMode : data?.overview.display.widgetMode || "remaining";
+    readyValues?.widgetMode || data?.overview.display.widgetMode || "remaining";
   const widgetCard =
-    settings.status === "ready" ? settings.values.widgetCard : data?.overview.display.widgetCard || "";
-  const refreshStrategy: RefreshStrategy =
-    settings.status === "ready" ? settings.values.refreshStrategy : "smart";
+    readyValues?.widgetCard ?? (data?.overview.display.widgetCard || "");
+  const refreshStrategy: RefreshStrategy = readyValues?.refreshStrategy || "smart";
   const subscriptionsChoice =
-    settings.status === "ready"
-      ? settings.values.subscriptions
-      : data?.overview.display.subscriptions || ["*"];
+    readyValues?.subscriptions || data?.overview.display.subscriptions || ["*"];
   const followAll = subscriptionsChoice.includes("*");
   const hiddenIds = new Set(
-    settings.status === "ready" ? settings.values.subscriptionHidden : data?.overview.display.subscriptionHidden || [],
+    readyValues?.subscriptionHidden || data?.overview.display.subscriptionHidden || [],
   );
-  const customNames =
-    settings.status === "ready" ? settings.values.names : data?.overview.display.names || {};
+  const customNames = readyValues?.names || data?.overview.display.names || {};
   const allCards = data?.allSubscriptions || [];
   const shownIdSet = new Set(data?.shownIds || []);
 
@@ -549,6 +566,41 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
       connectionMode: nextMode,
       cloudEnabled: nextMode === "cloud" ? true : prev.cloudEnabled,
     }));
+  }
+
+  async function saveCustomExternalUrl() {
+    const trimmed = effectiveCustomUrl.trim();
+    const ok = await queueSettingsPatch(
+      (prev) => ({ ...prev, customExternalUrl: trimmed }),
+      trimmed ? `已保存自定义 HTTPS 地址：${trimmed}` : "已清空自定义 HTTPS 地址",
+    );
+    if (ok) setCustomUrlDraft(null);
+  }
+
+  async function saveGistConfig() {
+    const nextId = effectiveGistId.trim();
+    const nextFile = effectiveGistFile.trim() || "paseo-usage-snapshot.json";
+    const ok = await queueSettingsPatch(
+      (prev) => ({ ...prev, gistId: nextId, gistFileName: nextFile }),
+      nextId ? `已保存 Gist 配置：${nextId}` : "已保存 Gist 配置（首次推送将自动创建未列出 Gist）",
+    );
+    if (ok) {
+      setGistIdDraft(null);
+      setGistFileDraft(null);
+    }
+  }
+
+  async function saveWebhookConfig() {
+    const nextPush = effectiveWebhookPush.trim();
+    const nextPull = effectiveWebhookPull.trim();
+    const ok = await queueSettingsPatch(
+      (prev) => ({ ...prev, webhookPushUrl: nextPush, webhookPullUrl: nextPull }),
+      "已保存 HTTPS Webhook 地址配置",
+    );
+    if (ok) {
+      setWebhookPushDraft(null);
+      setWebhookPullDraft(null);
+    }
   }
 
   async function changeRefreshStrategy(strategy: RefreshStrategy) {
@@ -808,6 +860,346 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
               })}
             </View>
 
+            {/* Mode-contextual inline settings (zero duplication with Plugin Settings) */}
+            {activeMode === "tailscale" && (
+              <View style={styles.controlBlock}>
+                <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+                  Tailscale 直连参数
+                </Text>
+                <Text style={styles.muted}>
+                  {data?.direct.tailscale.connected
+                    ? `已绑定 Tailscale：${data.direct.tailscale.ip}${data.direct.tailscale.dnsName ? ` (${data.direct.tailscale.dnsName})` : ""} · 端口 ${directPort}`
+                    : `${data?.direct.tailscale.error || "等待检测 Tailscale"} · 端口 ${directPort}`}
+                  {onOpenSettings ? "（监听端口可在「插件设置」修改）" : ""}
+                </Text>
+              </View>
+            )}
+
+            {activeMode === "lan" && (
+              <View style={styles.controlBlock}>
+                <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+                  局域网监听网卡（端口 {directPort}）
+                </Text>
+                <View style={styles.actionsRow}>
+                  <Pressable
+                    accessibilityRole="button"
+                    style={[styles.pill, !lanAddress && styles.pillActive]}
+                    onPress={() =>
+                      void queueSettingsPatch(
+                        (prev) => ({ ...prev, lanAddress: "" }),
+                        "已切换为自动选择局域网网卡",
+                      )
+                    }
+                  >
+                    <Text
+                      style={{
+                        color: !lanAddress ? theme.colors.accentForeground : theme.colors.foreground,
+                        fontSize: 12,
+                        fontWeight: !lanAddress ? "600" : "500",
+                      }}
+                    >
+                      自动选择
+                    </Text>
+                  </Pressable>
+                  {(data?.direct.lanCandidates || []).flatMap((iface) =>
+                    iface.addresses.map((addr) => {
+                      const active = lanAddress === addr;
+                      return (
+                        <Pressable
+                          key={`${iface.name}-${addr}`}
+                          accessibilityRole="button"
+                          style={[styles.pill, active && styles.pillActive]}
+                          onPress={() =>
+                            void queueSettingsPatch(
+                              (prev) => ({ ...prev, lanAddress: addr }),
+                              `局域网监听网卡已切换为 ${addr}`,
+                            )
+                          }
+                        >
+                          <Text
+                            style={{
+                              color: active ? theme.colors.accentForeground : theme.colors.foreground,
+                              fontSize: 12,
+                              fontWeight: active ? "600" : "500",
+                            }}
+                          >
+                            {iface.name} ({addr})
+                          </Text>
+                        </Pressable>
+                      );
+                    }),
+                  )}
+                </View>
+                <Text style={styles.muted}>
+                  明文局域网扫码页不传输脚本文件，请点击下方「复制 UsageWidget.js」到 Scriptable。
+                </Text>
+              </View>
+            )}
+
+            {activeMode === "custom" && (
+              <View style={styles.controlBlock}>
+                <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+                  自定义外部 HTTPS 地址
+                </Text>
+                <View style={styles.renameRow}>
+                  <TextInput
+                    style={styles.renameInput}
+                    value={effectiveCustomUrl}
+                    placeholder="https://usage.example.com"
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    onChangeText={setCustomUrlDraft}
+                    onSubmitEditing={() => void saveCustomExternalUrl()}
+                  />
+                  <Pressable
+                    accessibilityRole="button"
+                    style={styles.btnMini}
+                    onPress={() => void saveCustomExternalUrl()}
+                  >
+                    <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "600" }}>
+                      保存地址
+                    </Text>
+                  </Pressable>
+                </View>
+                <Text style={styles.muted}>
+                  公网禁止明文 HTTP，需将域名反向代理至本机 127.0.0.1:{directPort}。
+                </Text>
+              </View>
+            )}
+
+            {activeMode === "cloud" && (
+              <View style={styles.controlBlock}>
+                <View style={styles.cardTitleRow}>
+                  <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+                    定时推送脱敏快照
+                  </Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    style={[styles.pill, cloudEnabled && styles.pillActive]}
+                    onPress={() =>
+                      void queueSettingsPatch(
+                        (prev) => ({ ...prev, cloudEnabled: !prev.cloudEnabled }),
+                        !cloudEnabled ? "已开启云端定时推送" : "已关闭云端定时推送",
+                      )
+                    }
+                  >
+                    <Text
+                      style={{
+                        color: cloudEnabled ? theme.colors.accentForeground : theme.colors.foreground,
+                        fontSize: 11,
+                        fontWeight: "600",
+                      }}
+                    >
+                      {cloudEnabled ? "✓ 已开启" : "已关闭"}
+                    </Text>
+                  </Pressable>
+                </View>
+
+                <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+                  云端存储方式
+                </Text>
+                <View style={styles.actionsRow}>
+                  {(
+                    [
+                      { value: "github-gist", label: "GitHub Secret Gist（未列出）" },
+                      { value: "webhook", label: "自定义 HTTPS Webhook" },
+                    ] as const
+                  ).map((prov) => {
+                    const active = cloudProvider === prov.value;
+                    return (
+                      <Pressable
+                        key={prov.value}
+                        accessibilityRole="button"
+                        style={[styles.pill, active && styles.pillActive]}
+                        onPress={() =>
+                          void queueSettingsPatch(
+                            (prev) => ({ ...prev, cloudProvider: prov.value }),
+                            `已切换云端存储为「${prov.label}」`,
+                          )
+                        }
+                      >
+                        <Text
+                          style={{
+                            color: active ? theme.colors.accentForeground : theme.colors.foreground,
+                            fontSize: 12,
+                            fontWeight: active ? "600" : "500",
+                          }}
+                        >
+                          {prov.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+                <Text style={styles.muted}>
+                  {cloudProvider === "github-gist"
+                    ? "GitHub Secret Gist 为未列出（unlisted）链接而非严格私有，任何知道链接的人都可读取脱敏快照 JSON；如需严格鉴权请改用 HTTPS Webhook。"
+                    : "通过 Bearer Token 鉴权的独立 HTTPS 端点保护快照读取。"}
+                </Text>
+
+                <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+                  推送间隔
+                </Text>
+                <View style={styles.actionsRow}>
+                  {(
+                    [
+                      { sec: 60, label: "60 秒" },
+                      { sec: 180, label: "3 分钟" },
+                      { sec: 300, label: "5 分钟" },
+                      { sec: 600, label: "10 分钟" },
+                    ] as const
+                  ).map((opt) => {
+                    const active = cloudPushIntervalSec === opt.sec;
+                    return (
+                      <Pressable
+                        key={opt.sec}
+                        accessibilityRole="button"
+                        style={[styles.pill, active && styles.pillActive]}
+                        onPress={() =>
+                          void queueSettingsPatch(
+                            (prev) => ({ ...prev, cloudPushIntervalSec: opt.sec }),
+                            `云端推送间隔已设为每 ${opt.label}`,
+                          )
+                        }
+                      >
+                        <Text
+                          style={{
+                            color: active ? theme.colors.accentForeground : theme.colors.foreground,
+                            fontSize: 12,
+                            fontWeight: active ? "600" : "500",
+                          }}
+                        >
+                          {opt.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+
+                {cloudProvider === "github-gist" ? (
+                  <View style={{ gap: 6 }}>
+                    <TextInput
+                      style={styles.renameInput}
+                      value={effectiveGistId}
+                      placeholder="GitHub Secret Gist ID（留空首次推送自动创建）"
+                      placeholderTextColor={theme.colors.foregroundMuted}
+                      onChangeText={setGistIdDraft}
+                    />
+                    <View style={styles.renameRow}>
+                      <TextInput
+                        style={styles.renameInput}
+                        value={effectiveGistFile}
+                        placeholder="paseo-usage-snapshot.json"
+                        placeholderTextColor={theme.colors.foregroundMuted}
+                        onChangeText={setGistFileDraft}
+                        onSubmitEditing={() => void saveGistConfig()}
+                      />
+                      <Pressable
+                        accessibilityRole="button"
+                        style={styles.btnMini}
+                        onPress={() => void saveGistConfig()}
+                      >
+                        <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "600" }}>
+                          保存 Gist 配置
+                        </Text>
+                      </Pressable>
+                    </View>
+                    <View style={styles.cardTitleRow}>
+                      <Text style={styles.muted}>
+                        GitHub Token（gist 权限）：{data?.cloud.hasPushToken ? "已保存" : "未设置"}
+                      </Text>
+                      {onOpenSettings && (
+                        <Pressable
+                          accessibilityRole="button"
+                          style={styles.btnMini}
+                          onPress={onOpenSettings}
+                        >
+                          <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "600" }}>
+                            配置 Token
+                          </Text>
+                        </Pressable>
+                      )}
+                    </View>
+                  </View>
+                ) : (
+                  <View style={{ gap: 6 }}>
+                    <TextInput
+                      style={styles.renameInput}
+                      value={effectiveWebhookPush}
+                      placeholder="Push URL (https://worker.example.com/push)"
+                      placeholderTextColor={theme.colors.foregroundMuted}
+                      onChangeText={setWebhookPushDraft}
+                    />
+                    <TextInput
+                      style={styles.renameInput}
+                      value={effectiveWebhookPull}
+                      placeholder="Pull URL (HTTPS，留空复用 Push URL)"
+                      placeholderTextColor={theme.colors.foregroundMuted}
+                      onChangeText={setWebhookPullDraft}
+                      onSubmitEditing={() => void saveWebhookConfig()}
+                    />
+                    <View style={styles.cardTitleRow}>
+                      <View style={styles.actionsRow}>
+                        {(["POST", "PUT"] as const).map((m) => {
+                          const active = webhookMethod === m;
+                          return (
+                            <Pressable
+                              key={m}
+                              accessibilityRole="button"
+                              style={[styles.pill, active && styles.pillActive]}
+                              onPress={() =>
+                                void queueSettingsPatch(
+                                  (prev) => ({ ...prev, webhookMethod: m }),
+                                  `Webhook Push 方法已设为 ${m}`,
+                                )
+                              }
+                            >
+                              <Text
+                                style={{
+                                  color: active
+                                    ? theme.colors.accentForeground
+                                    : theme.colors.foreground,
+                                  fontSize: 11,
+                                  fontWeight: "600",
+                                }}
+                              >
+                                {m}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                      <Pressable
+                        accessibilityRole="button"
+                        style={styles.btnMini}
+                        onPress={() => void saveWebhookConfig()}
+                      >
+                        <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "600" }}>
+                          保存 Webhook 配置
+                        </Text>
+                      </Pressable>
+                    </View>
+                    <View style={styles.cardTitleRow}>
+                      <Text style={styles.muted}>
+                        Webhook Token：Push {data?.cloud.hasPushToken ? "已保存" : "未设置"} · Pull{" "}
+                        {data?.cloud.hasPullToken ? "已保存" : "未设置"}
+                      </Text>
+                      {onOpenSettings && (
+                        <Pressable
+                          accessibilityRole="button"
+                          style={styles.btnMini}
+                          onPress={onOpenSettings}
+                        >
+                          <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "600" }}>
+                            配置 Token
+                          </Text>
+                        </Pressable>
+                      )}
+                    </View>
+                  </View>
+                )}
+              </View>
+            )}
+
             {data?.qrSvg ? (
               <View style={styles.qrBox}>
                 <Icon icon={{ svg: data.qrSvg }} size={184} />
@@ -817,15 +1209,18 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                 <Text style={{ color: theme.colors.statusWarning, fontSize: 13 }}>
                   {data?.qrTargetLabel || "尚未生成配对二维码"}
                 </Text>
-                {activeMode === "cloud" && onOpenSettings && (
-                  <Pressable
-                    accessibilityRole="button"
-                    style={[styles.btnPrimary, { marginTop: 8, alignSelf: "flex-start" }]}
-                    onPress={onOpenSettings}
-                  >
-                    <Text style={styles.btnPrimaryText}>前往设置 GitHub Gist / Webhook</Text>
-                  </Pressable>
-                )}
+                {activeMode === "cloud" &&
+                  cloudProvider === "github-gist" &&
+                  !data?.cloud.hasPushToken &&
+                  onOpenSettings && (
+                    <Pressable
+                      accessibilityRole="button"
+                      style={[styles.btnPrimary, { marginTop: 8, alignSelf: "flex-start" }]}
+                      onPress={onOpenSettings}
+                    >
+                      <Text style={styles.btnPrimaryText}>前往「插件设置」填写云端 Token</Text>
+                    </Pressable>
+                  )}
               </View>
             )}
 
@@ -1229,16 +1624,14 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
               </Text>
             </View>
 
-            {/* Supplemental sources notice if configured or failing */}
-            {(data?.extraQuota.extraFeedError || data?.extraQuota.zhipuError) && (
+            {/* Supplemental external quota feed notice if failing */}
+            {data?.extraQuota.extraFeedError ? (
               <View style={styles.bannerWarn}>
                 <Text style={{ color: theme.colors.statusWarning, fontSize: 12 }}>
-                  补充配额源提示：
-                  {data.extraQuota.extraFeedError ? ` 外部源 (${data.extraQuota.extraFeedError})` : ""}
-                  {data.extraQuota.zhipuError ? ` 智谱 (${data.extraQuota.zhipuError})` : ""}
+                  外部配额源提示：{data.extraQuota.extraFeedError}
                 </Text>
               </View>
-            )}
+            ) : null}
 
             {/* Medium / Large Subscriptions selection, drag order & rename */}
             <View style={styles.cardTitleRow}>
@@ -1450,7 +1843,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
               })
             ) : (
               <Text style={styles.muted}>
-                暂未检测到 Paseo 订阅配额，可点右上角「刷新订阅」或在「插件设置 → 补充配额源」接入转发服务 / 智谱 API Key。
+                暂未检测到 Paseo 订阅配额，可点右上角「刷新订阅」、安装支持多厂商配额的 Paseo UsageSource 插件，或在「插件设置 → 外部配额 JSON 源」接入只读配额接口。
               </Text>
             )}
           </View>

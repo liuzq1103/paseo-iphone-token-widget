@@ -28,7 +28,6 @@ export interface StoredSecrets {
   webhookPushToken?: string;
   webhookPullToken?: string;
   extraQuotaToken?: string;
-  zhipuApiKey?: string;
 }
 
 export interface CloudMetaState {
@@ -234,6 +233,11 @@ export async function ensureState(file: string, now = Date.now()): Promise<Plugi
     if (!state.pairing.expiresAt) {
       const born = Date.parse(state.pairing.createdAt || "") || now;
       state.pairing.expiresAt = new Date(born + PAIRING_TTL_MS).toISOString();
+    }
+    const rawSecrets = state.secrets as Record<string, unknown>;
+    if ("zhipuApiKey" in rawSecrets) {
+      delete rawSecrets.zhipuApiKey;
+      await writeAtomicJson(file, state);
     }
     return state;
   }

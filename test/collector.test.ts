@@ -9,7 +9,7 @@ import {
   sanitizeForCloud,
   selectAndOrderCards,
 } from "../server/collector";
-import { normalizeZhipuQuotaResponse } from "../server/quotas";
+import { normalizeExternalQuotaFeed } from "../server/quotas";
 import { WidgetSettingsSchema } from "../shared/settings";
 import type { DisplayOptions, OverviewPayload, SubscriptionCard } from "../shared/types";
 
@@ -117,11 +117,11 @@ test("sanitizeForCloud remaps multi-account widgetCard IDs and keeps custom labe
   assert.deepEqual(out.display.names, {});
 });
 
-test("UsageCollector merges supplemental Zhipu quota, auto-retries error once, and keeps last good on outage", async () => {
+test("UsageCollector merges external quota feed, auto-retries error once, and keeps last good on outage", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "paseo-collector-"));
   try {
-    let settings = WidgetSettingsSchema.parse({
-      zhipuRegion: "bigmodel-cn",
+    const settings = WidgetSettingsSchema.parse({
+      extraQuotaUrl: "http://127.0.0.1:3425/v1",
       subscriptionOrder: ["glm", "codex"],
     });
     let failPaseo = false;
@@ -132,7 +132,7 @@ test("UsageCollector merges supplemental Zhipu quota, auto-retries error once, a
       tokenCacheFile: path.join(dir, "token-cache.json"),
       getPaseoApi: () => null,
       getSettings: () => settings,
-      getSecrets: () => ({ zhipuApiKey: "zk-test" }),
+      getSecrets: () => ({ extraQuotaToken: "tok-test" }),
       fetchQuotas: async (_api, ts) => {
         if (failPaseo) throw new Error("fetch failed");
         return {
@@ -141,9 +141,18 @@ test("UsageCollector merges supplemental Zhipu quota, auto-retries error once, a
           cards: [card("codex", "codex", "Codex")],
         };
       },
-      fetchZhipu: async (_reg, _key, ts) =>
-        normalizeZhipuQuotaResponse(
-          { data: { limits: [{ type: "TOKENS_LIMIT", unit: 3, number: 5, percentage: 12 }] } },
+      fetchExtraFeed: async (_url, _tok, ts) =>
+        normalizeExternalQuotaFeed(
+          {
+            data: [
+              {
+                provider: "zhipu",
+                name: "Zhipu GLM",
+                plan: "max",
+                windows: [{ name: "5 hours", used: 12, remaining: 88 }],
+              },
+            ],
+          },
           ts,
         ),
       scanTokens: async (_cache, ts) => ({
@@ -188,7 +197,7 @@ test("UsageCollector merges supplemental Zhipu quota, auto-retries error once, a
     );
     assert.equal(first.subscriptions[0].windows[0].remainingPercent, 88);
 
-    // Next refresh fails Paseo completely -> cached codex preserved & marked stale, zhipu stays fresh
+    // Next refresh fails Paseo completely -> cached codex preserved & marked stale, extra feed stays fresh
     failPaseo = true;
     clockMs += 60_000;
     await collector.refresh(false);

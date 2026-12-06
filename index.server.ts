@@ -17,7 +17,7 @@ import { CloudSnapshotPusher, buildCloudStatus } from "./server/cloudPush";
 import { UsageCollector, displayFromSettings, orderAllCards } from "./server/collector";
 import { DirectHttpController } from "./server/httpServer";
 import { renderQrSvg } from "./server/qr";
-import { fetchExternalQuotaFeed, fetchZhipuQuota } from "./server/quotas";
+import { fetchExternalQuotaFeed } from "./server/quotas";
 import {
   addDevice,
   deleteDevice,
@@ -154,9 +154,7 @@ export default function contribute(server: PluginServerContext) {
     collector.reschedule();
     cloudPusher.reschedule();
     void httpController.syncBinding();
-    const extraChanged =
-      prev.extraQuotaUrl !== next.values.extraQuotaUrl ||
-      prev.zhipuRegion !== next.values.zhipuRegion;
+    const extraChanged = prev.extraQuotaUrl !== next.values.extraQuotaUrl;
     if (extraChanged) {
       void collector.refresh(false);
     } else if (activeSettings.cloudEnabled) {
@@ -182,9 +180,12 @@ export default function contribute(server: PluginServerContext) {
     const cloud = buildCloudStatus(activeSettings, current.secrets, current.cloudMeta);
     if (cloud.provider === "github-gist") {
       if (!cloud.gistId || !current.secrets.githubToken) {
+        const missing: string[] = [];
+        if (!current.secrets.githubToken) missing.push("在「插件设置」填入 GitHub Token");
+        if (!cloud.gistId) missing.push("点击下方「立即推送快照」自动创建 Gist ID");
         return {
           pairingPayload: "",
-          targetLabel: "Configure GitHub Token & push once to generate Gist ID",
+          targetLabel: missing.join("，再") || "配置云端快照",
           containsSecret: false,
         };
       }
@@ -206,7 +207,7 @@ export default function contribute(server: PluginServerContext) {
     if (!pullUrl) {
       return {
         pairingPayload: "",
-        targetLabel: "Configure HTTPS Webhook Pull URL in Settings",
+        targetLabel: "请在上方填写并保存 HTTPS Webhook Push / Pull URL",
         containsSecret: false,
       };
     }
@@ -352,13 +353,6 @@ export default function contribute(server: PluginServerContext) {
           current.secrets.extraQuotaToken = input.extraQuotaToken.trim();
         }
       }
-      if (input.zhipuApiKey !== undefined) {
-        if (input.zhipuApiKey === null || !input.zhipuApiKey.trim()) {
-          delete current.secrets.zhipuApiKey;
-        } else {
-          current.secrets.zhipuApiKey = input.zhipuApiKey.trim();
-        }
-      }
       await saveState();
       const cloud = buildCloudStatus(activeSettings, current.secrets, current.cloudMeta);
       const extraQuota = collector.extraQuotaStatus();
@@ -367,13 +361,20 @@ export default function contribute(server: PluginServerContext) {
         hasPushToken: cloud.hasPushToken,
         hasPullToken: cloud.hasPullToken,
         hasExtraFeedToken: extraQuota.hasExtraFeedToken,
-        hasZhipuKey: extraQuota.hasZhipuKey,
       };
     }),
   );
 
   server.handle(testConnectionRpc, ({ target }, ctx) =>
     withPaseo(ctx, async () => {
+      try {
+        const latest = await settingsHandle.read();
+        if (latest.status === "ready") {
+          activeSettings = latest.values;
+        }
+      } catch {
+        // Use in-memory activeSettings if read fails
+      }
       if (target === "cloud-push") {
         await collector.refresh(false);
         return cloudPusher.push(true);
@@ -407,40 +408,6 @@ export default function contribute(server: PluginServerContext) {
           };
         }
       }
-      if (target === "zhipu-quota") {
-        const startedAt = Date.now();
-        const current = getStateSync();
-        if (activeSettings.zhipuRegion === "disabled") {
-          return {
-            ok: false,
-            latencyMs: Date.now() - startedAt,
-            detail: "Select a Zhipu / Z.ai region first.",
-            error: "Zhipu region is disabled.",
-          };
-        }
-        try {
-          const card = await fetchZhipuQuota(
-            activeSettings.zhipuRegion,
-            current.secrets.zhipuApiKey || "",
-          );
-          await collector.refresh(false);
-          return {
-            ok: Boolean(card),
-            latencyMs: Date.now() - startedAt,
-            detail: card
-              ? `${card.label}: ${card.windows.map((w) => `${w.label} ${w.remainingPercent ?? "-"}%`).join(" / ")}`
-              : "No active quota limits returned.",
-            error: card ? undefined : "No quota windows returned by API.",
-          };
-        } catch (error) {
-          return {
-            ok: false,
-            latencyMs: Date.now() - startedAt,
-            detail: "Zhipu quota API check failed.",
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-      }
       // target === "direct"
       const startedAt = Date.now();
       const status = httpController.status();
@@ -464,7 +431,7 @@ export default function contribute(server: PluginServerContext) {
           return {
             ok: true,
             latencyMs: Date.now() - startedAt,
-            detail: `${probeUrl} -> ${json.service || "ok"} (v${json.version || "1.1.0"})`,
+            detail: `${probeUrl} -> ${json.service || "ok"} (v${json.version || "1.2.0"})`,
           };
         } finally {
           clearTimeout(timer);
