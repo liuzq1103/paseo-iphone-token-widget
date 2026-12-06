@@ -12,6 +12,9 @@ export type RefreshStrategy = z.infer<typeof RefreshStrategySchema>;
 export const WidgetModeSchema = z.enum(["remaining", "used"]);
 export type WidgetMode = z.infer<typeof WidgetModeSchema>;
 
+export const LanguagePreferenceSchema = z.enum(["auto", "zh-CN", "en"]);
+export type LanguagePreference = z.infer<typeof LanguagePreferenceSchema>;
+
 export const UsageToneSchema = z.enum(["default", "ok", "warning", "danger"]);
 export type UsageTone = z.infer<typeof UsageToneSchema>;
 

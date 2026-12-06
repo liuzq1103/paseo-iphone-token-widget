@@ -9,10 +9,9 @@
 ## 核心特性
 
 - **桌面端全量控制手机端展示**（与原小组件配置习惯对齐）：
-  - **显示哪些订阅**：勾选决定中/大号组件与移动网页端显示的卡片，支持「✓ 全部订阅（跟随 Paseo 自动增删，并记住手动取消勾选的项）」与「仅显示已勾选订阅」两种模式（保底至少保留 1 张）。
-  - **拖拽排序 / 上下调整**：拖动 `⋮⋮` 把手或点击 `↑` `↓`，决定 iPhone 中/大号小组件与移动网页的展示顺序。
-  - **小号组件控制与数字方向**：电脑端直接点击选择小号组件默认卡片（或选「跟着第一个有数的」），一键切换全尺寸小组件显示「剩余 %」或「已用 %」。
-  - **自定义别名与更新节奏**：行内输入框随时修改卡片在手机上的显示名称；一键切换「智能更新 / 每 1 / 2 / 5 分钟」刷新频率，并自动同步触发云端快照推送。
+  - **中/大号订阅编排 vs 小号单卡**：订阅列表中的勾选、拖拽 `⋮⋮` 把手 / `↑` `↓` 排序决定 **中/大号组件** 与移动网页显示的卡片（每页最多 6 张），支持「跟随全部 ✓」与「手动勾选」（保底至少保留 1 张）；**小号组件** 则仅显示上方单独挑选的那 1 张卡片。
+  - **自定义别名与双语界面**：点击卡片「改名」即可修改 iPhone 上显示的卡片名称（**无需重新扫码**，系统桌面按 iOS WidgetKit 节奏刷新，或在 Scriptable 点开运行一次立即生效）；插件界面自动跟随 Paseo 语言设置（支持头部 `跟随 / 中文 / EN` 切换）。
+  - **更新节奏与数字方向**：一键切换全尺寸小组件显示「剩余 %」或「已用 %」，以及后台采样节奏（智能 / 1m / 2m / 5m）。
 - **Paseo 原生配额源 + 多供应商聚合插件兼容 + 异常容错**：
   - 优先读取 Paseo 守护进程配额，点右上角「刷新」强制调用 `paseo usage ls --refresh --json` 重新向各厂商拉取。
   - 原生兼容 [`kogekiplay/paseo-magpie`](https://github.com/kogekiplay/paseo-magpie) 等多供应商 Paseo UsageSource 插件输出的中文时段（`5 小时` / `7 天` / `每周`）与多账号 / 聚合卡（如 `Zhipu GLM`、`ChatGPT · alice`、`ChatGPT · 总额度`），并支持对 Paseo 与外部源重复出现的同账号卡片单独切换「自动 / Paseo / 外部源 / 都保留」。
@@ -41,7 +40,13 @@
 通过 Git 安装指定版本（推荐）：
 
 ```bash
-paseo plugin add git:liuzq1103/paseo-iphone-token-widget --ref v1.3.0
+paseo plugin add git:liuzq1103/paseo-iphone-token-widget --ref v1.4.0
+```
+
+若已发布至 npm（包名 `paseo-iphone-token-widget`），也可通过 npm 安装：
+
+```bash
+paseo plugin add npm:paseo-iphone-token-widget
 ```
 
 或在本地开发调试时直接安装工作区目录：
@@ -66,15 +71,16 @@ paseo plugin install /path/to/paseo-iphone-token-widget
 2. 回到主页面点击 **立即推送快照** 和 **测试云端拉取** 验证通过，扫码页即自动生成云端配对二维码。
 3. 在插件主页点击 **复制 `UsageWidget.js` (含当前配置)** 粘贴到 Scriptable（或运行 `SetupUsageWidget` 写入 Keychain），桌面添加组件即可使用。
 
-## Scriptable 小组件参数覆盖（可选）
+## Scriptable 多组件同时使用与参数覆盖（可选）
 
-通常无需填写 Parameter，电脑端改完保存后手机下次刷新即同步。如需在单个 iPhone 小组件上做个性化覆盖，可在 **编辑小组件 → Parameter** 中填写：
+同一部 iPhone 可以在桌面同时放置 **多个 Scriptable 小组件**，各自独立设置 Parameter 来呈现不同卡片组合。电脑端改名或调序无需重配二维码，只需留空或按如下参数覆盖即可：
 
 | 小组件尺寸 | Parameter 示例 | 效果 |
 | --- | --- | --- |
-| 小号（Small） | `codex` / `glm` / `antigravity@work` | 临时覆盖该小号组件显示的订阅卡片 |
-| 显示口径覆盖 | `used` / `remaining` / `codex\|used` | 临时强制按已用或剩余百分比展示 |
-| 中/大号翻页 | `page=2` 或 `page=2\|used` | 勾选卡片超过 6 张时切换到第 2 页 |
+| 小号（Small） | `codex` / `codex@fangzt98` / `glm` | 单独盯某一个订阅或特定账号 |
+| 中/大号多卡自选 | `codex,glm` 或 `codex,codex@fangzt98\|used` | 在同一张中/大号组件只展示指定卡片列表（可从插件卡片底部一键复制参数 ID） |
+| 显示口径覆盖 | `used` / `remaining` / `codex\|used` | 强制按已用或剩余百分比展示 |
+| 中/大号翻页 | `page=2` 或 `page=2\|used` | 卡片超过 6 张时切换到第 2 页 |
 
 ## 本地开发与验证
 

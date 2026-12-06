@@ -10,10 +10,11 @@ Instead of adding another heavy in-app chart dashboard inside Paseo, this plugin
 
 ## Key Features
 
-- **Desktop Remote Controls for iPhone Widgets**:
-  - **Subscription Visibility & Follow Mode**: Check/uncheck subscriptions to control medium/large widgets and mobile web view, switch between "Follow all Paseo subscriptions (remembering unchecked exclusions)" and manual pick, while keeping at least one visible card.
-  - **Drag & Button Reordering**: Drag the `⋮⋮` handle or use up/down controls to reorder cards across iPhone widgets and the mobile dashboard.
-  - **Small Widget Picker, Direction & Custom Names**: Pick the small widget's target card (`auto` or a specific subscription), toggle `remaining` vs. `used` percent globally, set custom display labels inline, and pick refresh frequency (`smart`, `1m`, `2m`, `5m`).
+- **Bilingual UI (Follows Paseo Locale) & Remote Widget Controls**:
+  - Follows Paseo's configured language (`Auto`) with a quick header toggle (`Auto` / `中文` / `EN`) across the main screen, Plugin Settings, sidebar, and command center.
+  - **Medium / Large vs Small Scope**: Check/uncheck and drag-to-reorder cards for **Medium & Large widgets and mobile web** (up to 6 per page); pick a dedicated card (or `Auto`) for the **Small widget** (`1` card).
+  - **Live Rename without Re-Scanning**: Edit any card's display name on desktop and save once—no QR re-scan needed (iOS WidgetKit refreshes on its background cadence, or run `UsageWidget` once inside Scriptable to force an immediate redraw).
+  - **Multi-Widget Per-Instance Subsets**: Add multiple Scriptable widgets on the same iPhone home screen and pass comma-separated card IDs in Widget Parameter (e.g., `codex,glm`, `codex@account|used`, or `page=2|used`); click the `Param: <id>` chip on any card to copy its ID.
 - **Native Paseo Quotas + Multi-Vendor UsageSource Compatibility + Fault Tolerance**:
   - Reads Paseo native usage (`paseo.providers.listUsage()` + `paseo usage ls --refresh --json` for force-refreshes) and strips `@domain` emails.
   - Seamlessly normalizes multi-vendor Paseo UsageSource plugins (such as [`kogekiplay/paseo-magpie`](https://github.com/kogekiplay/paseo-magpie), including Chinese periods `5 小时`/`每周`, per-account cards, and aggregate `总额度` cards), and lets you choose per duplicate card between `Auto`, `Paseo`, `External`, or `Both`.
@@ -34,7 +35,13 @@ If you run a local proxy (e.g., `HTTP_PROXY=http://127.0.0.1:7890`) on Windows, 
 Install directly from GitHub:
 
 ```bash
-paseo plugin add git:liuzq1103/paseo-iphone-token-widget --ref v1.3.0
+paseo plugin add git:liuzq1103/paseo-iphone-token-widget --ref v1.4.0
+```
+
+Or via npm once published:
+
+```bash
+paseo plugin add npm:paseo-iphone-token-widget
 ```
 
 Or install from a local checkout:

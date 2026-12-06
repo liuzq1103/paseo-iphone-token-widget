@@ -3,6 +3,7 @@ import { z } from "zod";
 import {
   CloudProviderSchema,
   ConnectionModeSchema,
+  LanguagePreferenceSchema,
   RefreshStrategySchema,
   SourcePreferenceSchema,
   WidgetModeSchema,
@@ -18,6 +19,7 @@ export const WidgetSettingsSchema = z.object({
   customExternalUrl: z.string().default(""),
   refreshStrategy: RefreshStrategySchema.default("smart"),
   widgetMode: WidgetModeSchema.default("remaining"),
+  language: LanguagePreferenceSchema.default("auto"),
   widgetCard: z.string().default(""),
   subscriptions: z.array(z.string()).default(["*"]),
   subscriptionHidden: z.array(z.string()).default([]),

@@ -83,6 +83,23 @@ export default function contribute(server: PluginServerContext) {
     return typeof diskCfg?.daemon?.listen === "string" ? diskCfg.daemon.listen : "";
   };
 
+  const syncLatestSettings = async () => {
+    try {
+      const latest = await settingsHandle.read();
+      if (latest.status === "ready") {
+        const prefChanged =
+          JSON.stringify(activeSettings.sourcePreference) !==
+          JSON.stringify(latest.values.sourcePreference);
+        activeSettings = latest.values;
+        if (prefChanged) {
+          collector.remerge();
+        }
+      }
+    } catch {
+      // Keep activeSettings fallback on read failure
+    }
+  };
+
   const collector = new UsageCollector({
     snapshotFile,
     tokenCacheFile,
@@ -101,7 +118,10 @@ export default function contribute(server: PluginServerContext) {
     getState: getStateSync,
     saveState,
     getTailnet: () => tailnet,
-    ensureOverview: () => collector.ensureFresh(),
+    ensureOverview: async () => {
+      await syncLatestSettings();
+      return collector.ensureFresh();
+    },
   });
 
   const cloudPusher = new CloudSnapshotPusher({
@@ -280,23 +300,6 @@ export default function contribute(server: PluginServerContext) {
     return fn();
   };
 
-  const syncLatestSettings = async () => {
-    try {
-      const latest = await settingsHandle.read();
-      if (latest.status === "ready") {
-        const prefChanged =
-          JSON.stringify(activeSettings.sourcePreference) !==
-          JSON.stringify(latest.values.sourcePreference);
-        activeSettings = latest.values;
-        if (prefChanged) {
-          collector.remerge();
-        }
-      }
-    } catch {
-      // Keep activeSettings fallback on read failure
-    }
-  };
-
   server.handle(getStatusRpc, (_input, ctx) =>
     withPaseo(ctx, async () => {
       await syncLatestSettings();
@@ -448,7 +451,7 @@ export default function contribute(server: PluginServerContext) {
           return {
             ok: true,
             latencyMs: Date.now() - startedAt,
-            detail: `${probeUrl} -> ${json.service || "ok"} (v${json.version || "1.3.0"})`,
+            detail: `${probeUrl} -> ${json.service || "ok"} (v${json.version || "1.4.0"})`,
           };
         } finally {
           clearTimeout(timer);

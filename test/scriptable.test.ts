@@ -14,6 +14,8 @@ test("Scriptable files match server templates byte-for-byte", () => {
   assert.equal(SETUP_USAGE_WIDGET_SOURCE, setupDisk);
   assert.equal(usageDisk.toLowerCase().includes("magpie"), false);
   assert.equal(setupDisk.toLowerCase().includes("magpie"), false);
+  assert.match(usageDisk, /resolveCard/);
+  assert.match(usageDisk, /"Cache-Control": "no-cache"/);
 });
 
 test("renderUsageWidgetScript injects direct, gist, and webhook configs cleanly", () => {

@@ -26,43 +26,48 @@ import { widgetSettings, type WidgetSettings } from "../shared/settings";
 import type {
   CloudProvider,
   ConnectionMode,
+  LanguagePreference,
   QuotaWindow,
   RefreshStrategy,
   SourcePreference,
   SubscriptionCard,
 } from "../shared/types";
+import { useWidgetI18n, type WidgetMessageKey } from "./i18n";
 
 interface WidgetScreenProps extends PluginScreenProps {
   onOpenSettings?: () => void;
 }
 
-const MODE_OPTIONS: ReadonlyArray<{ value: ConnectionMode; label: string }> = [
-  { value: "tailscale", label: "Tailscale" },
-  { value: "lan", label: "局域网" },
-  { value: "custom", label: "HTTPS" },
-  { value: "cloud", label: "云端" },
+const MODE_OPTIONS: ReadonlyArray<{ value: ConnectionMode; labelKey: WidgetMessageKey }> = [
+  { value: "tailscale", labelKey: "pairing.modeTailscale" },
+  { value: "lan", labelKey: "pairing.modeLan" },
+  { value: "custom", labelKey: "pairing.modeHttps" },
+  { value: "cloud", labelKey: "pairing.modeCloud" },
 ];
 
-const REFRESH_OPTIONS: ReadonlyArray<{ value: RefreshStrategy; label: string }> = [
-  { value: "smart", label: "智能" },
-  { value: "1m", label: "1m" },
-  { value: "2m", label: "2m" },
-  { value: "5m", label: "5m" },
+const REFRESH_OPTIONS: ReadonlyArray<{ value: RefreshStrategy; labelKey: WidgetMessageKey }> = [
+  { value: "smart", labelKey: "config.smart" },
+  { value: "1m", labelKey: "config.m1" },
+  { value: "2m", labelKey: "config.m2" },
+  { value: "5m", labelKey: "config.m5" },
 ];
 
-const SOURCE_PREF_OPTIONS: ReadonlyArray<{ value: SourcePreference; label: string }> = [
-  { value: "auto", label: "自动" },
-  { value: "paseo", label: "Paseo" },
-  { value: "extra-feed", label: "外部源" },
-  { value: "both", label: "都保留" },
+const SOURCE_PREF_OPTIONS: ReadonlyArray<{
+  value: SourcePreference;
+  labelKey: WidgetMessageKey;
+  toastKey: WidgetMessageKey;
+}> = [
+  { value: "auto", labelKey: "cards.prefAuto", toastKey: "cards.prefToastAuto" },
+  { value: "paseo", labelKey: "cards.prefPaseo", toastKey: "cards.prefToastPaseo" },
+  { value: "extra-feed", labelKey: "cards.prefExtra", toastKey: "cards.prefToastExtra" },
+  { value: "both", labelKey: "cards.prefBoth", toastKey: "cards.prefToastBoth" },
 ];
 
-const SOURCE_PREF_TEXT: Record<SourcePreference, string> = {
-  auto: "自动（Paseo 优先，异常时兜底）",
-  paseo: "仅保留 Paseo",
-  "extra-feed": "仅保留外部源",
-  both: "同时保留两张卡片",
-};
+const LANGUAGE_OPTIONS: ReadonlyArray<{ value: LanguagePreference; labelKey: WidgetMessageKey }> = [
+  { value: "auto", labelKey: "header.langAuto" },
+  { value: "zh-CN", labelKey: "header.langZh" },
+  { value: "en", labelKey: "header.langEn" },
+];
 
 function compactNumber(val: number | null | undefined): string {
   if (val == null || !Number.isFinite(val)) return "-";
@@ -70,16 +75,6 @@ function compactNumber(val: number | null | undefined): string {
   if (val >= 1e6) return `${(val / 1e6).toFixed(2).replace(/\.?0+$/, "")}M`;
   if (val >= 1e3) return `${(val / 1e3).toFixed(1).replace(/\.0$/, "")}K`;
   return String(Math.round(val));
-}
-
-function formatReset(win: QuotaWindow): string {
-  if (win.expired) return "已到期";
-  if (!win.resetsAt) return "未知重置";
-  const mins = Math.ceil((Date.parse(win.resetsAt) - Date.now()) / 60_000);
-  if (mins <= 0) return "已到期";
-  if (mins < 60) return `${mins}分后重置`;
-  if (mins < 1440) return `${Math.floor(mins / 60)}时${mins % 60}分后`;
-  return `${Math.floor(mins / 1440)}天${Math.floor((mins % 1440) / 60)}时后`;
 }
 
 function formatClock(iso: string | null | undefined): string {
@@ -93,6 +88,9 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
   const toast = useToast();
   const queryClient = useQueryClient();
   const settings = useSettings(widgetSettings);
+  const languagePref: LanguagePreference =
+    settings.status === "ready" ? settings.values.language : "auto";
+  const { t } = useWidgetI18n(languagePref);
 
   const fetchStatus = useRpc(getStatusRpc);
   const callRefresh = useRpc(refreshDataRpc);
@@ -147,7 +145,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
     const task = async (): Promise<boolean> => {
       let snap = settingsRef.current;
       if (snap.status !== "ready") {
-        toast.error("设置仍在加载中，请稍候");
+        toast.error(t("status.settingsLoading"));
         return false;
       }
       const prevRev = snap.revision;
@@ -169,7 +167,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
         if (successText) toast.show(successText, { variant: "success" });
         void queryClient.invalidateQueries({ queryKey: ["widget-status", host.id] });
       } else {
-        toast.error(settingsRef.current.saveError || "保存设置失败，请重试");
+        toast.error(settingsRef.current.saveError || t("status.saveRetryFailed"));
       }
       return ok;
     };
@@ -192,7 +190,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
     mutationFn: () => callRefresh({ forceQuotas: true }),
     onSuccess: (next) => {
       queryClient.setQueryData(["widget-status", host.id], next);
-      toast.show("已刷新最新配额与 Token 数据", { variant: "success" });
+      toast.show(t("status.refreshedToast"), { variant: "success" });
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
   });
@@ -201,7 +199,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
     mutationFn: () => callRotate({}),
     onSuccess: (next) => {
       queryClient.setQueryData(["widget-status", host.id], next);
-      toast.show("已生成新配对码", { variant: "success" });
+      toast.show(t("pairing.toastRotated"), { variant: "success" });
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
   });
@@ -212,9 +210,9 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
     onSuccess: (res, vars) => {
       if (vars.action === "create" && res.createdToken) {
         setManualToken(res.createdToken);
-        toast.show("已生成只读令牌（仅显示一次）", { variant: "success" });
+        toast.show(t("devices.toastTokenIssued"), { variant: "success" });
       } else {
-        toast.show("设备列表已更新", { variant: "info" });
+        toast.show(t("devices.toastDevicesUpdated"), { variant: "info" });
       }
       void queryClient.invalidateQueries({ queryKey: ["widget-status", host.id] });
     },
@@ -226,7 +224,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
     onSuccess: (res) => {
       const msg = res.ok
         ? `${res.detail} (${res.latencyMs}ms)`
-        : `${res.detail}: ${res.error || "Failed"}`;
+        : t("pairing.testErrorPrefix", { detail: res.detail, error: res.error || "Failed" });
       setTestBanner({ ok: res.ok, text: msg });
       if (res.ok) toast.show(msg, { variant: "success" });
       else toast.error(msg);
@@ -244,12 +242,12 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
     onSuccess: (res) => {
       toast.show(
         res.containsSecret
-          ? `已复制 ${res.filename}（含云端凭据，请勿分享）`
-          : `已复制 ${res.filename}`,
+          ? t("scripts.toastCopiedWidgetSecret", { file: res.filename })
+          : t("scripts.toastCopiedWidget", { file: res.filename }),
         { variant: "success" },
       );
     },
-    onError: () => toast.error("复制失败，请检查剪贴板权限"),
+    onError: () => toast.error(t("pairing.toastCopyFail")),
   });
 
   const styles = useMemo(
@@ -387,7 +385,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
           gap: 3,
         },
         segmentedItem: {
-          paddingHorizontal: 10,
+          paddingHorizontal: 9,
           paddingVertical: 5,
           borderRadius: 6,
         },
@@ -629,6 +627,16 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
     [theme, layout.compact],
   );
 
+  const formatReset = (win: QuotaWindow): string => {
+    if (win.expired) return t("reset.expired");
+    if (!win.resetsAt) return t("reset.unknown");
+    const mins = Math.ceil((Date.parse(win.resetsAt) - Date.now()) / 60_000);
+    if (mins <= 0) return t("reset.expired");
+    if (mins < 60) return t("reset.mins", { m: mins });
+    if (mins < 1440) return t("reset.hoursMins", { h: Math.floor(mins / 60), m: mins % 60 });
+    return t("reset.daysHours", { d: Math.floor(mins / 1440), h: Math.floor((mins % 1440) / 60) });
+  };
+
   const data = statusQuery.data;
   const readyValues = settings.status === "ready" ? settings.values : null;
   const activeMode: ConnectionMode = readyValues?.connectionMode || "tailscale";
@@ -682,6 +690,13 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
 
   const visibleCards = allCards.filter((card) => isCardShown(card));
 
+  async function switchLanguage(nextLang: LanguagePreference, label: string) {
+    await queueSettingsPatch(
+      (prev) => ({ ...prev, language: nextLang }),
+      t("header.toastLangChanged", { label }),
+    );
+  }
+
   async function switchMode(nextMode: ConnectionMode) {
     setTestBanner(null);
     await queueSettingsPatch((prev) => ({
@@ -695,7 +710,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
     const trimmed = effectiveCustomUrl.trim();
     const ok = await queueSettingsPatch(
       (prev) => ({ ...prev, customExternalUrl: trimmed }),
-      trimmed ? `已保存 HTTPS 地址：${trimmed}` : "已清空自定义地址",
+      trimmed ? t("pairing.toastCustomSaved", { url: trimmed }) : t("pairing.toastCustomCleared"),
     );
     if (ok) setCustomUrlDraft(null);
   }
@@ -705,7 +720,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
     const nextFile = effectiveGistFile.trim() || "paseo-usage-snapshot.json";
     const ok = await queueSettingsPatch(
       (prev) => ({ ...prev, gistId: nextId, gistFileName: nextFile }),
-      nextId ? `已保存 Gist 配置：${nextId}` : "已保存 Gist 配置（首次推送自动创建）",
+      nextId ? t("pairing.toastGistSaved", { id: nextId }) : t("pairing.toastGistAuto"),
     );
     if (ok) {
       setGistIdDraft(null);
@@ -718,7 +733,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
     const nextPull = effectiveWebhookPull.trim();
     const ok = await queueSettingsPatch(
       (prev) => ({ ...prev, webhookPushUrl: nextPush, webhookPullUrl: nextPull }),
-      "已保存 Webhook 配置",
+      t("pairing.toastWebhookSaved"),
     );
     if (ok) {
       setWebhookPushDraft(null);
@@ -727,16 +742,19 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
   }
 
   async function changeRefreshStrategy(strategy: RefreshStrategy) {
+    const opt = REFRESH_OPTIONS.find((o) => o.value === strategy);
     await queueSettingsPatch(
       (prev) => ({ ...prev, refreshStrategy: strategy }),
-      `已切换刷新间隔：${REFRESH_OPTIONS.find((o) => o.value === strategy)?.label || strategy}`,
+      t("config.toastRefresh", { label: opt ? t(opt.labelKey) : strategy }),
     );
   }
 
   async function changeWidgetDirection(nextMode: "remaining" | "used") {
     await queueSettingsPatch(
       (prev) => ({ ...prev, widgetMode: nextMode }),
-      `小组件已切换为显示「${nextMode === "used" ? "已用 %" : "剩余 %"}」`,
+      t("config.toastDirection", {
+        label: nextMode === "used" ? t("config.used") : t("config.remaining"),
+      }),
     );
   }
 
@@ -745,68 +763,76 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
     const name = picked ? displayedLabel(picked) : cardId;
     await queueSettingsPatch(
       (prev) => ({ ...prev, widgetCard: cardId }),
-      cardId ? `小号卡片已指定：${name}` : "小号卡片已设为自动",
+      cardId ? t("config.toastSmallPicked", { name }) : t("config.toastSmallAuto"),
     );
   }
 
   async function toggleFollowAll() {
     const ids = allCards.map((c) => c.id);
-    await queueSettingsPatch((prev) => {
-      const currentlyFollowing = prev.subscriptions.includes("*");
-      if (currentlyFollowing) {
-        const picked = ids.filter((id) => !prev.subscriptionHidden.includes(id));
+    await queueSettingsPatch(
+      (prev) => {
+        const currentlyFollowing = prev.subscriptions.includes("*");
+        if (currentlyFollowing) {
+          const picked = ids.filter((id) => !prev.subscriptionHidden.includes(id));
+          return {
+            ...prev,
+            subscriptions: picked.length > 0 ? picked : ids.slice(0, 1),
+          };
+        }
         return {
           ...prev,
-          subscriptions: picked.length > 0 ? picked : ids.slice(0, 1),
+          subscriptions: ["*"],
         };
-      }
-      return {
-        ...prev,
-        subscriptions: ["*"],
-      };
-    }, followAll ? "已切换为手动筛选显示" : "已切换为跟随 Paseo 全部订阅");
+      },
+      followAll ? t("cards.toastManualPick") : t("cards.toastFollowAll"),
+    );
   }
 
   async function toggleCardVisibility(card: SubscriptionCard) {
     const shownNow = isCardShown(card);
     if (shownNow && visibleCards.length <= 1 && allCards.length > 0) {
-      toast.error("至少保留一张订阅卡片显示");
+      toast.error(t("cards.toastNeedOne"));
       return;
     }
 
-    await queueSettingsPatch((prev) => {
-      const hiddenSet = new Set(prev.subscriptionHidden);
-      const isFollow = prev.subscriptions.includes("*");
-      let nextSubs = [...prev.subscriptions];
+    await queueSettingsPatch(
+      (prev) => {
+        const hiddenSet = new Set(prev.subscriptionHidden);
+        const isFollow = prev.subscriptions.includes("*");
+        let nextSubs = [...prev.subscriptions];
 
-      if (shownNow) {
-        hiddenSet.add(card.id);
-        if (!isFollow) {
-          nextSubs = nextSubs.filter((entry) => entry !== card.id && entry !== card.provider);
-        }
-      } else {
-        hiddenSet.delete(card.id);
-        if (hiddenSet.has(card.provider)) {
-          hiddenSet.delete(card.provider);
-          for (const other of allCards) {
-            if (other.provider === card.provider && other.id !== card.id) {
-              hiddenSet.add(other.id);
+        if (shownNow) {
+          hiddenSet.add(card.id);
+          if (!isFollow) {
+            nextSubs = nextSubs.filter((entry) => entry !== card.id && entry !== card.provider);
+          }
+        } else {
+          hiddenSet.delete(card.id);
+          if (hiddenSet.has(card.provider)) {
+            hiddenSet.delete(card.provider);
+            for (const other of allCards) {
+              if (other.provider === card.provider && other.id !== card.id) {
+                hiddenSet.add(other.id);
+              }
             }
           }
+          if (!isFollow && !nextSubs.includes(card.id)) {
+            nextSubs.push(card.id);
+          }
         }
-        if (!isFollow && !nextSubs.includes(card.id)) {
-          nextSubs.push(card.id);
-        }
-      }
 
-      const nextOrder = allCards.map((c) => c.id);
-      return {
-        ...prev,
-        subscriptionHidden: [...hiddenSet],
-        subscriptionOrder: prev.subscriptionOrder.length ? prev.subscriptionOrder : nextOrder,
-        subscriptions: isFollow ? ["*"] : nextSubs,
-      };
-    }, shownNow ? `已隐藏「${displayedLabel(card)}」` : `已显示「${displayedLabel(card)}」`);
+        const nextOrder = allCards.map((c) => c.id);
+        return {
+          ...prev,
+          subscriptionHidden: [...hiddenSet],
+          subscriptionOrder: prev.subscriptionOrder.length ? prev.subscriptionOrder : nextOrder,
+          subscriptions: isFollow ? ["*"] : nextSubs,
+        };
+      },
+      shownNow
+        ? t("cards.toastHidden", { name: displayedLabel(card) })
+        : t("cards.toastShown", { name: displayedLabel(card) }),
+    );
   }
 
   async function reorderCards(fromIndex: number, toIndex: number) {
@@ -832,7 +858,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
         subscriptionOrder: nextOrder,
         subscriptions: isFollow ? ["*"] : shownOrdered.length ? shownOrdered : nextOrder.slice(0, 1),
       };
-    }, "已更新卡片排序");
+    }, t("cards.toastReordered"));
   }
 
   function startEditingName(card: SubscriptionCard) {
@@ -859,20 +885,22 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
         else delete nextNames[card.id];
         return { ...prev, names: nextNames };
       },
-      trimmed ? `已将「${card.label}」重命名为「${trimmed}」` : "已恢复默认显示名称",
+      trimmed
+        ? t("cards.toastRenamed", { from: card.label, to: trimmed })
+        : t("cards.toastNameReset"),
     );
     if (ok) {
       setEditingNameId(null);
     }
   }
 
-  async function changeSourcePreference(dupKey: string, pref: SourcePreference) {
+  async function changeSourcePreference(dupKey: string, pref: SourcePreference, toastText: string) {
     await queueSettingsPatch((prev) => {
       const nextPref = { ...prev.sourcePreference };
       if (pref === "auto") delete nextPref[dupKey];
       else nextPref[dupKey] = pref;
       return { ...prev, sourcePreference: nextPref };
-    }, `重复源策略：${SOURCE_PREF_TEXT[pref]}`);
+    }, t("cards.toastPrefChanged", { pref: toastText }));
   }
 
   const createDragResponder = (card: SubscriptionCard, index: number) =>
@@ -928,18 +956,18 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
   const statusText =
     activeMode === "cloud"
       ? data?.cloud.configured
-        ? "云端就绪"
-        : "云端待配置"
+        ? t("header.cloudReady")
+        : t("header.cloudSetup")
       : data?.direct.running
-        ? "直连就绪"
-        : "直连未就绪";
+        ? t("header.directReady")
+        : t("header.directNotReady");
 
   return (
     <ScrollView style={styles.root} contentContainerStyle={styles.container}>
-      {/* Compact Header */}
+      {/* Compact Header with Language Switcher */}
       <View style={styles.headerRow}>
         <View style={styles.titleGroup}>
-          <Text style={styles.title}>iPhone 额度小组件</Text>
+          <Text style={styles.title}>{t("header.title")}</Text>
           <View style={styles.statusPill}>
             <View style={[styles.statusDot, { backgroundColor: statusColor }]} />
             <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "500" }}>
@@ -952,6 +980,31 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
         </View>
 
         <View style={styles.actionsRow}>
+          <View style={styles.segmentedWrap}>
+            {LANGUAGE_OPTIONS.map((opt) => {
+              const active = languagePref === opt.value;
+              const lbl = t(opt.labelKey);
+              return (
+                <Pressable
+                  key={opt.value}
+                  accessibilityRole="button"
+                  style={[styles.segmentedItem, active && styles.segmentedItemActive]}
+                  onPress={() => void switchLanguage(opt.value, lbl)}
+                >
+                  <Text
+                    style={{
+                      color: active ? theme.colors.accentForeground : theme.colors.foreground,
+                      fontSize: 12,
+                      fontWeight: active ? "600" : "500",
+                    }}
+                  >
+                    {lbl}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+
           <Pressable
             accessibilityRole="button"
             style={styles.btnSecondary}
@@ -959,7 +1012,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
           >
             <Icon name="RefreshCw" size={14} color={theme.colors.foreground} />
             <Text style={styles.btnSecondaryText}>
-              {refreshMutation.isPending ? "刷新中..." : "刷新"}
+              {refreshMutation.isPending ? t("header.refreshing") : t("header.refresh")}
             </Text>
           </Pressable>
           {onOpenSettings && (
@@ -969,7 +1022,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
               onPress={onOpenSettings}
             >
               <Icon name="Settings" size={14} color={theme.colors.foreground} />
-              <Text style={styles.btnSecondaryText}>设置</Text>
+              <Text style={styles.btnSecondaryText}>{t("header.settings")}</Text>
             </Pressable>
           )}
         </View>
@@ -978,7 +1031,12 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
       {statusQuery.isError && (
         <View style={styles.calloutErr}>
           <Text style={{ color: theme.colors.statusDanger, fontSize: 13 }}>
-            状态读取失败：{statusQuery.error instanceof Error ? statusQuery.error.message : String(statusQuery.error)}
+            {t("status.readFailed", {
+              error:
+                statusQuery.error instanceof Error
+                  ? statusQuery.error.message
+                  : String(statusQuery.error),
+            })}
           </Text>
         </View>
       )}
@@ -989,36 +1047,40 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
           {/* 2-tile Token summary */}
           <View style={styles.kpiRow}>
             <View style={styles.kpiTile}>
-              <Text style={styles.muted}>今日真实 Token</Text>
+              <Text style={styles.muted}>{t("kpi.todayTitle")}</Text>
               <Text style={styles.kpiValue}>{compactNumber(data?.overview.usage.today?.totalTokens)}</Text>
               <Text style={styles.muted}>
                 {data?.overview.usage.today
-                  ? `${data.overview.usage.today.requests} 次 · 命中 ${
-                      data.overview.usage.today.cacheHitPercent != null
-                        ? `${data.overview.usage.today.cacheHitPercent}%`
-                        : "-"
-                    }`
-                  : "暂无今日会话"}
+                  ? t("kpi.todayMeta", {
+                      requests: data.overview.usage.today.requests,
+                      hit:
+                        data.overview.usage.today.cacheHitPercent != null
+                          ? `${data.overview.usage.today.cacheHitPercent}%`
+                          : "-",
+                    })
+                  : t("kpi.noSessionToday")}
               </Text>
             </View>
             <View style={styles.kpiTile}>
-              <Text style={styles.muted}>近 7 日 Token</Text>
+              <Text style={styles.muted}>{t("kpi.weekTitle")}</Text>
               <Text style={styles.kpiValue}>{compactNumber(data?.overview.usage.week?.totalTokens)}</Text>
-              <Text style={styles.muted}>更新于 {formatClock(data?.overview.sources.quotas.observedAt)}</Text>
+              <Text style={styles.muted}>
+                {t("kpi.updatedAt", { time: formatClock(data?.overview.sources.quotas.observedAt) })}
+              </Text>
             </View>
           </View>
 
           {/* Unified compact widget display controls */}
           <View style={styles.surfaceCard}>
-            <Text style={styles.sectionTitle}>小组件配置</Text>
+            <Text style={styles.sectionTitle}>{t("config.title")}</Text>
 
             <View style={styles.controlRow}>
-              <Text style={styles.controlLabel}>显示口径</Text>
+              <Text style={styles.controlLabel}>{t("config.directionLabel")}</Text>
               <View style={styles.segmentedWrap}>
                 {(
                   [
-                    { value: "remaining", label: "剩余 %" },
-                    { value: "used", label: "已用 %" },
+                    { value: "remaining", label: t("config.remaining") },
+                    { value: "used", label: t("config.used") },
                   ] as const
                 ).map((opt) => {
                   const active = widgetMode === opt.value;
@@ -1045,7 +1107,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
             </View>
 
             <View style={styles.controlRow}>
-              <Text style={styles.controlLabel}>刷新节奏</Text>
+              <Text style={styles.controlLabel}>{t("config.refreshLabel")}</Text>
               <View style={styles.segmentedWrap}>
                 {REFRESH_OPTIONS.map((opt) => {
                   const active = refreshStrategy === opt.value;
@@ -1063,7 +1125,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                           fontWeight: active ? "600" : "500",
                         }}
                       >
-                        {opt.label}
+                        {t(opt.labelKey)}
                       </Text>
                     </Pressable>
                   );
@@ -1072,7 +1134,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
             </View>
 
             <View style={{ gap: 8 }}>
-              <Text style={styles.controlLabel}>小号默认卡片</Text>
+              <Text style={styles.controlLabel}>{t("config.smallCardLabel")}</Text>
               <View style={styles.actionsRow}>
                 <Pressable
                   accessibilityRole="button"
@@ -1086,7 +1148,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                       fontWeight: !widgetCard ? "600" : "500",
                     }}
                   >
-                    自动
+                    {t("config.smallCardAuto")}
                   </Text>
                 </Pressable>
                 {visibleCards.map((card) => {
@@ -1114,38 +1176,41 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
             </View>
           </View>
 
-          {/* Subscription cards section */}
-          <View style={styles.sectionHeader}>
-            <View style={styles.actionsRow}>
-              <Text style={styles.sectionTitle}>订阅卡片</Text>
-              <View style={styles.tagChip}>
-                <Text style={styles.muted}>
-                  显示 {visibleCards.length}/{allCards.length}
-                </Text>
+          {/* Subscription cards section with clear Medium / Large scope label */}
+          <View style={{ gap: 4 }}>
+            <View style={styles.sectionHeader}>
+              <View style={styles.actionsRow}>
+                <Text style={styles.sectionTitle}>{t("cards.title")}</Text>
+                <View style={styles.tagChip}>
+                  <Text style={styles.muted}>
+                    {t("cards.shownCount", { shown: visibleCards.length, total: allCards.length })}
+                  </Text>
+                </View>
               </View>
-            </View>
 
-            <Pressable
-              accessibilityRole="button"
-              style={[styles.pill, followAll && styles.pillActive]}
-              onPress={() => void toggleFollowAll()}
-            >
-              <Text
-                style={{
-                  color: followAll ? theme.colors.accentForeground : theme.colors.foreground,
-                  fontSize: 12,
-                  fontWeight: "600",
-                }}
+              <Pressable
+                accessibilityRole="button"
+                style={[styles.pill, followAll && styles.pillActive]}
+                onPress={() => void toggleFollowAll()}
               >
-                {followAll ? "跟随全部 ✓" : "手动勾选"}
-              </Text>
-            </Pressable>
+                <Text
+                  style={{
+                    color: followAll ? theme.colors.accentForeground : theme.colors.foreground,
+                    fontSize: 12,
+                    fontWeight: "600",
+                  }}
+                >
+                  {followAll ? t("cards.followAll") : t("cards.manualPick")}
+                </Text>
+              </Pressable>
+            </View>
+            <Text style={styles.muted}>{t("cards.scopeSubtitle")}</Text>
           </View>
 
           {data?.extraQuota.extraFeedError ? (
             <View style={styles.calloutWarn}>
               <Text style={{ color: theme.colors.statusWarning, fontSize: 12 }}>
-                外部配额源异常：{data.extraQuota.extraFeedError}
+                {t("cards.extraFeedErrorBanner", { error: data.extraQuota.extraFeedError })}
               </Text>
             </View>
           ) : null}
@@ -1230,7 +1295,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                       {card.origin === "extra-feed" ? (
                         <View style={styles.tagChip}>
                           <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "600" }}>
-                            外部源
+                            {t("cards.originExtra")}
                           </Text>
                         </View>
                       ) : null}
@@ -1238,7 +1303,9 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
 
                     <View style={styles.subRightRow}>
                       <Text style={[styles.pctText, { color: pctColor }]}>
-                        {pct == null ? "-" : `${widgetMode === "used" ? "用 " : ""}${Math.round(pct)}%`}
+                        {pct == null
+                          ? "-"
+                          : `${widgetMode === "used" ? t("cards.usedPrefix") : ""}${Math.round(pct)}%`}
                       </Text>
 
                       <Pressable
@@ -1247,7 +1314,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                         onPress={() => startEditingName(card)}
                       >
                         <Icon name="Pencil" size={11} color={theme.colors.foregroundMuted} />
-                        <Text style={styles.muted}>改名</Text>
+                        <Text style={styles.muted}>{t("cards.renameBtn")}</Text>
                       </Pressable>
 
                       <Pressable
@@ -1273,35 +1340,56 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
 
                   <View style={styles.metaRow}>
                     <Text style={styles.muted}>
-                      {primary ? `${primary.label} · ${formatReset(primary)}` : "暂无可用窗口"}
-                      {card.stale ? " · 缓存" : ""}
+                      {primary ? `${primary.label} · ${formatReset(primary)}` : t("cards.noWindows")}
+                      {card.stale ? ` · ${t("cards.staleBadge")}` : ""}
                     </Text>
-                    <Text style={styles.muted}>
-                      {secondary
-                        ? `${secondary.label} ${
-                            widgetMode === "used"
-                              ? Math.round(secondary.usedPercent ?? 0)
-                              : Math.round(secondary.remainingPercent ?? 0)
-                          }%`
-                        : ""}
-                      {card.usage?.today
-                        ? `${secondary ? " · " : ""}今日 ${compactNumber(card.usage.today.totalTokens)}`
-                        : ""}
-                    </Text>
+
+                    <View style={styles.actionsRow}>
+                      <Text style={styles.muted}>
+                        {secondary
+                          ? `${secondary.label} ${
+                              widgetMode === "used"
+                                ? Math.round(secondary.usedPercent ?? 0)
+                                : Math.round(secondary.remainingPercent ?? 0)
+                            }%`
+                          : ""}
+                        {card.usage?.today
+                          ? `${secondary ? " · " : ""}${t("cards.secondaryTokens", {
+                              tokens: compactNumber(card.usage.today.totalTokens),
+                            })}`
+                          : ""}
+                      </Text>
+
+                      <Pressable
+                        accessibilityRole="button"
+                        style={styles.tagChip}
+                        onPress={() =>
+                          void copyText(card.id)
+                            .then(() =>
+                              toast.show(t("cards.paramIdCopied", { id: card.id }), {
+                                variant: "success",
+                              }),
+                            )
+                            .catch(() => toast.error(t("pairing.toastCopyFail")))
+                        }
+                      >
+                        <Text style={styles.muted}>{t("cards.paramIdChip", { id: card.id })}</Text>
+                      </Pressable>
+                    </View>
                   </View>
 
                   {card.error ? (
                     <Text style={{ color: theme.colors.statusWarning, fontSize: 12 }}>
                       {card.error}
                       {card.provider === "codex" && /fetch failed/i.test(card.error)
-                        ? "（若开启代理，请为 Paseo 设置 NODE_USE_ENV_PROXY=1）"
+                        ? ` ${t("cards.codexProxyHint")}`
                         : ""}
                     </Text>
                   ) : null}
 
                   {hasDuplicateChoice && card.duplicateKey ? (
                     <View style={styles.duplicateBar}>
-                      <Text style={styles.muted}>重复来源保留</Text>
+                      <Text style={styles.muted}>{t("cards.dupSourceLabel")}</Text>
                       <View style={styles.segmentedWrap}>
                         {SOURCE_PREF_OPTIONS.map((opt) => {
                           const active = currentPref === opt.value;
@@ -1310,7 +1398,13 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                               key={opt.value}
                               accessibilityRole="button"
                               style={[styles.segmentedItem, active && styles.segmentedItemActive]}
-                              onPress={() => void changeSourcePreference(card.duplicateKey!, opt.value)}
+                              onPress={() =>
+                                void changeSourcePreference(
+                                  card.duplicateKey!,
+                                  opt.value,
+                                  t(opt.toastKey),
+                                )
+                              }
                             >
                               <Text
                                 style={{
@@ -1321,7 +1415,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                                   fontWeight: active ? "600" : "500",
                                 }}
                               >
-                                {opt.label}
+                                {t(opt.labelKey)}
                               </Text>
                             </Pressable>
                           );
@@ -1337,7 +1431,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                         value={editingNameText}
                         maxLength={32}
                         autoFocus
-                        placeholder={`输入显示名称（默认 ${card.label}）`}
+                        placeholder={t("cards.renamePlaceholder", { defaultName: card.label })}
                         placeholderTextColor={theme.colors.foregroundMuted}
                         returnKeyType="done"
                         onChangeText={setEditingNameText}
@@ -1355,7 +1449,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                             fontWeight: "600",
                           }}
                         >
-                          保存
+                          {t("cards.saveBtn")}
                         </Text>
                       </Pressable>
                       {savedCustom ? (
@@ -1364,7 +1458,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                           style={styles.btnMini}
                           onPress={() => void saveCustomCardName(card, "")}
                         >
-                          <Text style={styles.muted}>还原</Text>
+                          <Text style={styles.muted}>{t("cards.resetNameBtn")}</Text>
                         </Pressable>
                       ) : null}
                       <Pressable
@@ -1372,7 +1466,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                         style={styles.btnMini}
                         onPress={() => setEditingNameId(null)}
                       >
-                        <Text style={styles.muted}>取消</Text>
+                        <Text style={styles.muted}>{t("cards.cancelBtn")}</Text>
                       </Pressable>
                     </View>
                   ) : null}
@@ -1381,9 +1475,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
             })
           ) : (
             <View style={styles.surfaceCard}>
-              <Text style={styles.muted}>
-                暂未获取到订阅配额。请点击右上角「刷新」，或在「设置」中接入外部配额 JSON 源。
-              </Text>
+              <Text style={styles.muted}>{t("cards.emptyState")}</Text>
             </View>
           )}
         </View>
@@ -1392,7 +1484,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
         <View style={styles.sideDock}>
           {/* Pairing Card */}
           <View style={styles.surfaceCard}>
-            <Text style={styles.sectionTitle}>手机配对</Text>
+            <Text style={styles.sectionTitle}>{t("pairing.title")}</Text>
 
             <View style={styles.segmentedWrap}>
               {MODE_OPTIONS.map((opt) => {
@@ -1415,7 +1507,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                         fontWeight: active ? "600" : "500",
                       }}
                     >
-                      {opt.label}
+                      {t(opt.labelKey)}
                     </Text>
                   </Pressable>
                 );
@@ -1425,20 +1517,25 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
             {activeMode === "tailscale" && (
               <Text style={styles.muted}>
                 {data?.direct.tailscale.connected
-                  ? `${data.direct.tailscale.ip}:${directPort}${data.direct.tailscale.dnsName ? ` · ${data.direct.tailscale.dnsName}` : ""}`
-                  : data?.direct.tailscale.error || `等待检测 Tailscale · 端口 ${directPort}`}
+                  ? `${data.direct.tailscale.ip}:${directPort}${
+                      data.direct.tailscale.dnsName ? ` · ${data.direct.tailscale.dnsName}` : ""
+                    }`
+                  : data?.direct.tailscale.error || t("pairing.tailscaleWait", { port: directPort })}
               </Text>
             )}
 
             {activeMode === "lan" && (
               <View style={{ gap: 8 }}>
-                <Text style={styles.controlLabel}>监听网卡（端口 {directPort}）</Text>
+                <Text style={styles.controlLabel}>{t("pairing.lanNicLabel", { port: directPort })}</Text>
                 <View style={styles.actionsRow}>
                   <Pressable
                     accessibilityRole="button"
                     style={[styles.pill, !lanAddress && styles.pillActive]}
                     onPress={() =>
-                      void queueSettingsPatch((prev) => ({ ...prev, lanAddress: "" }), "已切换为自动选择网卡")
+                      void queueSettingsPatch(
+                        (prev) => ({ ...prev, lanAddress: "" }),
+                        t("pairing.toastLanAuto"),
+                      )
                     }
                   >
                     <Text
@@ -1448,7 +1545,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                         fontWeight: !lanAddress ? "600" : "500",
                       }}
                     >
-                      自动
+                      {t("pairing.lanAuto")}
                     </Text>
                   </Pressable>
                   {(data?.direct.lanCandidates || []).flatMap((iface) =>
@@ -1462,7 +1559,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                           onPress={() =>
                             void queueSettingsPatch(
                               (prev) => ({ ...prev, lanAddress: addr }),
-                              `已绑定局域网地址 ${addr}`,
+                              t("pairing.toastLanPicked", { addr }),
                             )
                           }
                         >
@@ -1489,7 +1586,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                   <TextInput
                     style={styles.textInput}
                     value={effectiveCustomUrl}
-                    placeholder="https://usage.example.com"
+                    placeholder={t("pairing.customUrlPlaceholder")}
                     placeholderTextColor={theme.colors.foregroundMuted}
                     onChangeText={setCustomUrlDraft}
                     onSubmitEditing={() => void saveCustomExternalUrl()}
@@ -1502,11 +1599,11 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                     <Text
                       style={{ color: theme.colors.accentForeground, fontSize: 12, fontWeight: "600" }}
                     >
-                      保存
+                      {t("pairing.saveBtn")}
                     </Text>
                   </Pressable>
                 </View>
-                <Text style={styles.muted}>需反向代理至本机 127.0.0.1:{directPort}</Text>
+                <Text style={styles.muted}>{t("pairing.customUrlHint", { port: directPort })}</Text>
               </View>
             )}
 
@@ -1519,7 +1616,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                     onPress={() =>
                       void queueSettingsPatch(
                         (prev) => ({ ...prev, cloudEnabled: !prev.cloudEnabled }),
-                        !cloudEnabled ? "已开启云端定时推送" : "已关闭云端定时推送",
+                        !cloudEnabled ? t("pairing.toastCloudOn") : t("pairing.toastCloudOff"),
                       )
                     }
                   >
@@ -1530,20 +1627,21 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                         fontWeight: "600",
                       }}
                     >
-                      {cloudEnabled ? "定时推送 ✓" : "推送已暂停"}
+                      {cloudEnabled ? t("pairing.cloudEnabled") : t("pairing.cloudPaused")}
                     </Text>
                   </Pressable>
 
                   <View style={styles.segmentedWrap}>
                     {(
                       [
-                        { sec: 60, label: "1m" },
-                        { sec: 180, label: "3m" },
-                        { sec: 300, label: "5m" },
-                        { sec: 600, label: "10m" },
+                        { sec: 60, labelKey: "pairing.interval1m" },
+                        { sec: 180, labelKey: "pairing.interval3m" },
+                        { sec: 300, labelKey: "pairing.interval5m" },
+                        { sec: 600, labelKey: "pairing.interval10m" },
                       ] as const
                     ).map((opt) => {
                       const active = cloudPushIntervalSec === opt.sec;
+                      const lbl = t(opt.labelKey);
                       return (
                         <Pressable
                           key={opt.sec}
@@ -1552,7 +1650,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                           onPress={() =>
                             void queueSettingsPatch(
                               (prev) => ({ ...prev, cloudPushIntervalSec: opt.sec }),
-                              `推送间隔已设为 ${opt.label}`,
+                              t("pairing.toastCloudInterval", { label: lbl }),
                             )
                           }
                         >
@@ -1565,7 +1663,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                               fontWeight: active ? "600" : "500",
                             }}
                           >
-                            {opt.label}
+                            {lbl}
                           </Text>
                         </Pressable>
                       );
@@ -1576,11 +1674,12 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                 <View style={styles.segmentedWrap}>
                   {(
                     [
-                      { value: "github-gist", label: "Secret Gist" },
-                      { value: "webhook", label: "HTTPS Webhook" },
+                      { value: "github-gist", labelKey: "pairing.providerGist" },
+                      { value: "webhook", labelKey: "pairing.providerWebhook" },
                     ] as const
                   ).map((prov) => {
                     const active = cloudProvider === prov.value;
+                    const lbl = t(prov.labelKey);
                     return (
                       <Pressable
                         key={prov.value}
@@ -1593,7 +1692,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                         onPress={() =>
                           void queueSettingsPatch(
                             (prev) => ({ ...prev, cloudProvider: prov.value }),
-                            `云端通道已切换为 ${prov.label}`,
+                            t("pairing.toastCloudProvider", { label: lbl }),
                           )
                         }
                       >
@@ -1606,7 +1705,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                             fontWeight: active ? "600" : "500",
                           }}
                         >
-                          {prov.label}
+                          {lbl}
                         </Text>
                       </Pressable>
                     );
@@ -1615,13 +1714,11 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
 
                 {cloudProvider === "github-gist" ? (
                   <View style={{ gap: 8 }}>
-                    <Text style={styles.muted}>
-                      Secret Gist 为未列出链接，凭链接可读脱敏快照。
-                    </Text>
+                    <Text style={styles.muted}>{t("pairing.gistNotice")}</Text>
                     <TextInput
                       style={styles.inputBlock}
                       value={effectiveGistId}
-                      placeholder="Gist ID（留空首次推送自动创建）"
+                      placeholder={t("pairing.gistIdPlaceholder")}
                       placeholderTextColor={theme.colors.foregroundMuted}
                       onChangeText={setGistIdDraft}
                     />
@@ -1629,7 +1726,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                       <TextInput
                         style={styles.textInput}
                         value={effectiveGistFile}
-                        placeholder="paseo-usage-snapshot.json"
+                        placeholder={t("pairing.gistFilePlaceholder")}
                         placeholderTextColor={theme.colors.foregroundMuted}
                         onChangeText={setGistFileDraft}
                         onSubmitEditing={() => void saveGistConfig()}
@@ -1646,13 +1743,17 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                             fontWeight: "600",
                           }}
                         >
-                          保存
+                          {t("pairing.saveBtn")}
                         </Text>
                       </Pressable>
                     </View>
                     <View style={styles.controlRow}>
                       <Text style={styles.muted}>
-                        GitHub Token：{data?.cloud.hasPushToken ? "已保存" : "未设置"}
+                        {t("pairing.githubTokenStatus", {
+                          state: data?.cloud.hasPushToken
+                            ? t("pairing.savedStatus")
+                            : t("pairing.unsetStatus"),
+                        })}
                       </Text>
                       {onOpenSettings && (
                         <Pressable
@@ -1661,7 +1762,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                           onPress={onOpenSettings}
                         >
                           <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "600" }}>
-                            配置 Token
+                            {t("pairing.configTokenBtn")}
                           </Text>
                         </Pressable>
                       )}
@@ -1672,14 +1773,14 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                     <TextInput
                       style={styles.inputBlock}
                       value={effectiveWebhookPush}
-                      placeholder="Push URL (https://...)"
+                      placeholder={t("pairing.webhookPushPlaceholder")}
                       placeholderTextColor={theme.colors.foregroundMuted}
                       onChangeText={setWebhookPushDraft}
                     />
                     <TextInput
                       style={styles.inputBlock}
                       value={effectiveWebhookPull}
-                      placeholder="Pull URL（留空复用 Push URL）"
+                      placeholder={t("pairing.webhookPullPlaceholder")}
                       placeholderTextColor={theme.colors.foregroundMuted}
                       onChangeText={setWebhookPullDraft}
                     />
@@ -1695,7 +1796,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                               onPress={() =>
                                 void queueSettingsPatch(
                                   (prev) => ({ ...prev, webhookMethod: m }),
-                                  `Push 方法已设为 ${m}`,
+                                  t("pairing.toastWebhookMethod", { method: m }),
                                 )
                               }
                             >
@@ -1726,14 +1827,20 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                             fontWeight: "600",
                           }}
                         >
-                          保存
+                          {t("pairing.saveBtn")}
                         </Text>
                       </Pressable>
                     </View>
                     <View style={styles.controlRow}>
                       <Text style={styles.muted}>
-                        Token：Push {data?.cloud.hasPushToken ? "✓" : "未设"} · Pull{" "}
-                        {data?.cloud.hasPullToken ? "✓" : "未设"}
+                        {t("pairing.webhookTokenStatus", {
+                          push: data?.cloud.hasPushToken
+                            ? t("pairing.tokenOk")
+                            : t("pairing.tokenUnset"),
+                          pull: data?.cloud.hasPullToken
+                            ? t("pairing.tokenOk")
+                            : t("pairing.tokenUnset"),
+                        })}
                       </Text>
                       {onOpenSettings && (
                         <Pressable
@@ -1742,7 +1849,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                           onPress={onOpenSettings}
                         >
                           <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "600" }}>
-                            配置 Token
+                            {t("pairing.configTokenBtn")}
                           </Text>
                         </Pressable>
                       )}
@@ -1759,7 +1866,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
             ) : (
               <View style={styles.calloutWarn}>
                 <Text style={{ color: theme.colors.statusWarning, fontSize: 12 }}>
-                  {data?.qrTargetLabel || "尚未生成配对二维码"}
+                  {data?.qrTargetLabel || t("pairing.qrNotReady")}
                 </Text>
                 {activeMode === "cloud" &&
                   cloudProvider === "github-gist" &&
@@ -1770,7 +1877,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                       style={[styles.btnPrimary, { alignSelf: "flex-start" }]}
                       onPress={onOpenSettings}
                     >
-                      <Text style={styles.btnPrimaryText}>前往设置 GitHub Token</Text>
+                      <Text style={styles.btnPrimaryText}>{t("pairing.goSetTokenBtn")}</Text>
                     </Pressable>
                   )}
               </View>
@@ -1780,16 +1887,16 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
               <Text selectable numberOfLines={2} style={styles.muted}>
                 {data.qrTargetLabel}
                 {activeMode !== "cloud" && data.direct.pairingCodeExpiresInSec > 0
-                  ? ` · ${Math.floor(data.direct.pairingCodeExpiresInSec / 60)}分${
-                      data.direct.pairingCodeExpiresInSec % 60
-                    }秒`
+                  ? ` · ${Math.floor(data.direct.pairingCodeExpiresInSec / 60)}:${String(
+                      data.direct.pairingCodeExpiresInSec % 60,
+                    ).padStart(2, "0")}`
                   : ""}
               </Text>
             ) : null}
 
             {data?.qrContainsSecret ? (
               <Text style={{ color: theme.colors.statusWarning, fontSize: 12 }}>
-                二维码含只读凭据，请勿公开分享。
+                {t("pairing.qrSecretWarn")}
               </Text>
             ) : null}
 
@@ -1802,7 +1909,9 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                     onPress={() => rotateMutation.mutate()}
                   >
                     <Icon name="QrCode" size={13} color={theme.colors.foreground} />
-                    <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>换码</Text>
+                    <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+                      {t("pairing.rotateBtn")}
+                    </Text>
                   </Pressable>
                   <Pressable
                     accessibilityRole="button"
@@ -1810,7 +1919,9 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                     onPress={() => testMutation.mutate("direct")}
                   >
                     <Icon name="Activity" size={13} color={theme.colors.foreground} />
-                    <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>测试</Text>
+                    <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+                      {t("pairing.testBtn")}
+                    </Text>
                   </Pressable>
                 </>
               ) : (
@@ -1822,7 +1933,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                   >
                     <Icon name="UploadCloud" size={13} color={theme.colors.accentForeground} />
                     <Text style={{ color: theme.colors.accentForeground, fontSize: 12, fontWeight: "600" }}>
-                      立即推送
+                      {t("pairing.pushNowBtn")}
                     </Text>
                   </Pressable>
                   <Pressable
@@ -1831,7 +1942,9 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                     onPress={() => testMutation.mutate("cloud-pull")}
                   >
                     <Icon name="DownloadCloud" size={13} color={theme.colors.foreground} />
-                    <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>测试拉取</Text>
+                    <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+                      {t("pairing.testPullBtn")}
+                    </Text>
                   </Pressable>
                 </>
               )}
@@ -1842,12 +1955,14 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                   style={styles.btnMini}
                   onPress={() =>
                     void copyText(data.pairingPayload)
-                      .then(() => toast.show("已复制配对链接", { variant: "success" }))
-                      .catch(() => toast.error("复制失败"))
+                      .then(() => toast.show(t("pairing.toastCopiedLink"), { variant: "success" }))
+                      .catch(() => toast.error(t("pairing.toastCopyFail")))
                   }
                 >
                   <Icon name="Copy" size={13} color={theme.colors.foreground} />
-                  <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>复制链接</Text>
+                  <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+                    {t("pairing.copyLinkBtn")}
+                  </Text>
                 </Pressable>
               ) : null}
             </View>
@@ -1868,14 +1983,14 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
 
           {/* Scriptable scripts card with collapsible install guide */}
           <View style={styles.surfaceCard}>
-            <Text style={styles.sectionTitle}>Scriptable 脚本</Text>
+            <Text style={styles.sectionTitle}>{t("scripts.title")}</Text>
             <Pressable
               accessibilityRole="button"
               style={styles.btnPrimary}
               onPress={() => copyScriptMutation.mutate({ kind: "widget", embedConfig: true })}
             >
               <Icon name="Copy" size={14} color={theme.colors.accentForeground} />
-              <Text style={styles.btnPrimaryText}>复制 UsageWidget.js (含当前配置)</Text>
+              <Text style={styles.btnPrimaryText}>{t("scripts.copyWidgetBtn")}</Text>
             </Pressable>
             <View style={styles.actionsRow}>
               <Pressable
@@ -1884,7 +1999,9 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                 onPress={() => copyScriptMutation.mutate({ kind: "setup", embedConfig: false })}
               >
                 <Icon name="FileCode" size={13} color={theme.colors.foreground} />
-                <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>复制 Setup 脚本</Text>
+                <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+                  {t("scripts.copySetupBtn")}
+                </Text>
               </Pressable>
               <Pressable
                 accessibilityRole="button"
@@ -1892,26 +2009,19 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                 onPress={() => setShowInstallGuide((prev) => !prev)}
               >
                 <Text style={styles.muted}>
-                  {showInstallGuide ? "收起步骤 ▾" : "安装步骤 ▸"}
+                  {showInstallGuide ? t("scripts.hideSteps") : t("scripts.showSteps")}
                 </Text>
               </Pressable>
             </View>
 
-            {showInstallGuide && (
-              <Text style={styles.bodyText}>
-                1. 在 iPhone 安装免费 App Scriptable。{"\n"}
-                2. 点击上方「复制 UsageWidget.js」粘贴新建同名脚本（推荐）。{"\n"}
-                3. 运行一次（或扫码运行 Setup 脚本）写入 iOS Keychain。{"\n"}
-                4. 主屏幕添加 Scriptable 组件选 UsageWidget 即可，显示内容跟随左侧同步。
-              </Text>
-            )}
+            {showInstallGuide && <Text style={styles.bodyText}>{t("scripts.guideBody")}</Text>}
           </View>
 
           {/* Devices or Cloud status card */}
           <View style={styles.surfaceCard}>
             <View style={styles.sectionHeader}>
               <Text style={styles.sectionTitle}>
-                {activeMode === "cloud" ? "云端推送状态" : "已配对设备"}
+                {activeMode === "cloud" ? t("devices.cloudStatusTitle") : t("devices.title")}
               </Text>
               {activeMode !== "cloud" && (
                 <Pressable
@@ -1919,7 +2029,9 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                   style={styles.btnMini}
                   onPress={() => deviceMutation.mutate({ action: "create", name: "iPhone" })}
                 >
-                  <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>签发令牌</Text>
+                  <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+                    {t("devices.issueTokenBtn")}
+                  </Text>
                 </Pressable>
               )}
             </View>
@@ -1928,15 +2040,19 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
               <View style={{ gap: 6 }}>
                 <Text style={styles.bodyText}>
                   {data?.cloud.provider === "github-gist"
-                    ? "GitHub Secret Gist（未列出）"
-                    : "自定义 HTTPS Webhook"}
+                    ? t("devices.cloudStatusGist")
+                    : t("devices.cloudStatusWebhook")}
                 </Text>
                 <Text style={styles.muted}>
-                  上次推送：{data?.cloud.lastPushAt ? formatClock(data.cloud.lastPushAt) : "尚未推送"}
+                  {t("devices.lastPush", {
+                    time: data?.cloud.lastPushAt
+                      ? formatClock(data.cloud.lastPushAt)
+                      : t("devices.notPushedYet"),
+                  })}
                   {data?.cloud.lastPushOk === true
-                    ? " · 成功"
+                    ? t("devices.pushOk")
                     : data?.cloud.lastPushOk === false
-                      ? ` · 失败 (${data.cloud.lastPushError})`
+                      ? t("devices.pushFail", { error: data.cloud.lastPushError })
                       : ""}
                 </Text>
               </View>
@@ -1945,7 +2061,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                 {manualToken ? (
                   <View style={styles.calloutOk}>
                     <Text style={{ color: theme.colors.statusSuccess, fontSize: 12, fontWeight: "600" }}>
-                      新只读令牌（仅显示一次）：
+                      {t("devices.newTokenTitle")}
                     </Text>
                     <Text selectable style={{ color: theme.colors.foreground, fontSize: 12 }}>
                       {manualToken}
@@ -1954,10 +2070,12 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                       accessibilityRole="button"
                       style={[styles.btnMini, { alignSelf: "flex-start" }]}
                       onPress={() =>
-                        void copyText(manualToken).then(() => toast.show("已复制令牌", { variant: "success" }))
+                        void copyText(manualToken).then(() =>
+                          toast.show(t("devices.toastTokenCopied"), { variant: "success" }),
+                        )
                       }
                     >
-                      <Text style={styles.muted}>复制令牌</Text>
+                      <Text style={styles.muted}>{t("devices.copyTokenBtn")}</Text>
                     </Pressable>
                   </View>
                 ) : null}
@@ -1973,10 +2091,13 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                             fontWeight: "500",
                           }}
                         >
-                          {dev.name} {dev.revokedAt ? "(已撤销)" : ""}
+                          {dev.name} {dev.revokedAt ? t("devices.revokedTag") : ""}
                         </Text>
                         <Text style={styles.muted}>
-                          配对 {formatClock(dev.createdAt)} · 访问 {formatClock(dev.lastAccessAt)}
+                          {t("devices.devMeta", {
+                            created: formatClock(dev.createdAt),
+                            last: formatClock(dev.lastAccessAt),
+                          })}
                         </Text>
                       </View>
                       {!dev.revokedAt ? (
@@ -1985,7 +2106,9 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                           style={styles.btnMini}
                           onPress={() => deviceMutation.mutate({ action: "revoke", id: dev.id })}
                         >
-                          <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>撤销</Text>
+                          <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
+                            {t("devices.revokeBtn")}
+                          </Text>
                         </Pressable>
                       ) : (
                         <Pressable
@@ -1993,13 +2116,13 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                           style={styles.btnMini}
                           onPress={() => deviceMutation.mutate({ action: "delete", id: dev.id })}
                         >
-                          <Text style={styles.muted}>删除</Text>
+                          <Text style={styles.muted}>{t("devices.deleteBtn")}</Text>
                         </Pressable>
                       )}
                     </View>
                   ))
                 ) : (
-                  <Text style={styles.muted}>暂无已配对 iPhone</Text>
+                  <Text style={styles.muted}>{t("devices.nonePaired")}</Text>
                 )}
               </View>
             )}

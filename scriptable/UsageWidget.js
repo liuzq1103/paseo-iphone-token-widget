@@ -4,7 +4,8 @@
 // optionally "|used" to show consumed instead of remaining percent (codex|used),
 // or "|remaining" to show what is left again.
 // One account of a vendor is named codex@<account>; the vendor on its own selects the first account.
-// On medium and large families "used" alone flips every card; "page=2|used" selects another page.
+// On medium and large families "used" flips every card, "page=2|used" selects another page,
+// and comma-separated ids ("codex,glm" or "codex,codex@account|used") show custom subsets per widget instance.
 const SETTINGS_KEY = "paseo-iphone-token-widget-v1";
 let PAIRED = null;
 
@@ -213,7 +214,7 @@ if (hasValidConfig(settings)) {
       fresh = await req.loadJSON();
     } else {
       req = new Request(settings.baseURL + "/api/v1/overview");
-      req.headers = { Authorization: "Bearer " + settings.token };
+      req.headers = { Authorization: "Bearer " + settings.token, "Cache-Control": "no-cache" };
       req.timeoutInterval = 10;
       fresh = await req.loadJSON();
     }
@@ -639,15 +640,23 @@ if (!hasValidConfig(settings) || !data || data.schemaVersion !== 1) {
 
   const status = failure || (cached ? "缓存 " : "") + clock(observations[0] || data.generatedAt);
 
+  function resolveCard(cards, rawToken) {
+    const query = String(rawToken || "").trim();
+    if (!query) return null;
+    const exact = cards.find(c => c && c.id === query);
+    if (exact) return exact;
+    const lower = query.toLowerCase();
+    const same = cards.filter(c => c && String(c.id).toLowerCase() === lower);
+    if (same.length === 1) return same[0];
+    const vendor = PROVIDER_ALIASES[lower] || lower;
+    const byProvider = cards.find(c => c && (c.provider === vendor || c.provider === lower));
+    if (byProvider) return byProvider;
+    return cards.find(c => c && String(c.account || "").toLowerCase() === lower) || null;
+  }
+
   if (family === "small") {
     const cards = data.subscriptions || [];
-    const exact = chosen ? cards.find(c => c.id === chosen) : null;
-    const same = chosen ? cards.filter(c => String(c.id).toLowerCase() === chosen.toLowerCase()) : [];
-    const wanted = chosen ? String(chosen).toLowerCase() : "";
-    const vendor = PROVIDER_ALIASES[wanted] || wanted;
-    const byProvider = wanted ? cards.find(c => c.provider === vendor || c.provider === wanted) : null;
-    const byAccount = wanted ? cards.find(c => String(c.account || "").toLowerCase() === wanted) : null;
-    const found = exact || (same.length === 1 ? same[0] : null) || byProvider || byAccount;
+    const found = resolveCard(cards, chosen);
     const card = found || cards.find(c => c && c.usage && c.usage.today) || cards[0];
     const missing = Boolean(chosen) && !found && Boolean(card);
     const primary = (card && card.windows && card.windows[0]) || emptyWindow;
@@ -690,12 +699,29 @@ if (!hasValidConfig(settings) || !data || data.schemaVersion !== 1) {
     text(foot, status, 9, cached ? colors.warning : colors.muted);
   } else {
     const all = data.subscriptions || [];
-    const pages = Math.max(1, Math.ceil(all.length / 6));
+    const rawCardList = selectors
+      .flatMap(sel => String(sel).replace(/^cards=/i, "").split(","))
+      .map(s => s.trim())
+      .filter(Boolean);
+    let pool = all;
+    if (rawCardList.length > 0) {
+      const picked = [];
+      const seenIds = new Set();
+      for (const item of rawCardList) {
+        const matched = resolveCard(all, item);
+        if (matched && !seenIds.has(matched.id)) {
+          seenIds.add(matched.id);
+          picked.push(matched);
+        }
+      }
+      if (picked.length > 0) pool = picked;
+    }
+    const pages = Math.max(1, Math.ceil(pool.length / 6));
     const pageToken = pageParts[0] || "page=1";
     const rawPage = pageToken.slice(5);
     const pageNumber = /^\d+$/.test(rawPage) ? Number(rawPage) : NaN;
     const page = Number.isSafeInteger(pageNumber) && pageNumber > 0 ? Math.min(pageNumber, pages) : 1;
-    const shown = all.slice((page - 1) * 6, page * 6);
+    const shown = pool.slice((page - 1) * 6, page * 6);
     const windows = shown.map(card => windowLabel((card.windows && card.windows[0]) || emptyWindow));
     const sharedWindow = windows.length && windows.every(lbl => lbl === windows[0]) ? windows[0] : "";
     const dirLabel = (showUsed ? "已用" : "剩余") + (sharedWindow ? " · " + sharedWindow : "额度");

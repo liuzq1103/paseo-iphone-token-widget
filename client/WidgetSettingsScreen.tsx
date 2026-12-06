@@ -16,11 +16,13 @@ import { useEffect, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { getStatusRpc, setSecretsRpc, testConnectionRpc } from "../shared/rpc";
 import { widgetSettings, type WidgetSettings } from "../shared/settings";
+import { useWidgetI18n } from "./i18n";
 
 export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
   const toast = useToast();
   const queryClient = useQueryClient();
   const settings = useSettings(widgetSettings);
+  const { t } = useWidgetI18n(settings.status === "ready" ? settings.values.language : "auto");
   const fetchStatus = useRpc(getStatusRpc);
   const saveSecrets = useRpc(setSecretsRpc);
   const runTest = useRpc(testConnectionRpc);
@@ -59,7 +61,7 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
           vars.githubToken === undefined &&
           vars.webhookPushToken === undefined);
       toast.show(
-        onlyClearing ? "凭据已从本机安全文件中移除" : "凭据已安全保存（本机 0600 文件）",
+        onlyClearing ? t("settingsPage.credClearedToast") : t("settingsPage.credSavedToast"),
         { variant: "success" },
       );
       setGithubTokenDraft("");
@@ -89,7 +91,7 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
     return (
       <View style={{ padding: 20 }}>
         <Text style={{ color: theme.colors.statusDanger }}>
-          设置加载失败：{settings.error}
+          {t("settingsPage.loadingFail", { error: settings.error })}
         </Text>
       </View>
     );
@@ -137,14 +139,17 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
     return ok;
   }
 
-  async function patchAndSave(patch: Partial<WidgetSettings>, successMessage = "已保存设置"): Promise<boolean> {
+  async function patchAndSave(
+    patch: Partial<WidgetSettings>,
+    successMessage = t("settingsPage.savedToast"),
+  ): Promise<boolean> {
     const ok = await saveWithRetry((prev) => ({ ...prev, ...patch }));
     if (ok) {
       toast.show(successMessage, { variant: "success" });
       void queryClient.invalidateQueries({ queryKey: ["widget-status", host.id] });
       return true;
     }
-    toast.error(settingsRef.current.saveError || "保存设置失败，请重试");
+    toast.error(settingsRef.current.saveError || t("settingsPage.retrySaveFail"));
     return false;
   }
 
@@ -153,7 +158,7 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
     if (effectiveExtraUrl !== values.extraQuotaUrl) {
       const ok = await saveWithRetry((prev) => ({ ...prev, extraQuotaUrl: effectiveExtraUrl }));
       if (!ok) {
-        toast.error(settingsRef.current.saveError || "保存外部配额源 URL 失败，请重试");
+        toast.error(settingsRef.current.saveError || t("settingsPage.retryUrlFail"));
         return;
       }
       setExtraUrlDraft(null);
@@ -165,7 +170,7 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
     }
 
     if (!effectiveExtraUrl) {
-      toast.show("已禁用外部配额源", { variant: "success" });
+      toast.show(t("settingsPage.extraDisabledToast"), { variant: "success" });
       void queryClient.invalidateQueries({ queryKey: ["widget-status", host.id] });
       return;
     }
@@ -180,38 +185,38 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
       setPortDraft(null);
       setExtraUrlDraft(null);
       setFormEpoch((n) => n + 1);
-      toast.show("已恢复默认设置", { variant: "success" });
+      toast.show(t("settingsPage.resetToast"), { variant: "success" });
       void queryClient.invalidateQueries({ queryKey: ["widget-status", host.id] });
     } else {
-      toast.error(settingsRef.current.saveError || "重置设置失败，请重试");
+      toast.error(settingsRef.current.saveError || t("settingsPage.resetFail"));
     }
   }
 
   const extraActionHint = extra?.extraFeedConfigured
     ? extra.extraFeedError
-      ? `最近读取异常：${extra.extraFeedError}`
-      : `当前已接入 ${extra.extraFeedCount} 张外部卡片`
-    : "未配置外部配额源（留空并保存即禁用）";
+      ? t("settingsPage.extraStatusErr", { error: extra.extraFeedError })
+      : t("settingsPage.extraStatusCount", { count: extra.extraFeedCount })
+    : t("settingsPage.extraStatusDisabled");
 
   return (
     <View style={{ gap: 16 }}>
-      <SettingsSection title="直连服务端口与重置">
+      <SettingsSection title={t("settingsPage.sectionPort")}>
         <SettingsCard>
           <SettingsInput
             key={`port-${formEpoch}`}
-            label="直连 HTTP 端口"
-            hint="默认 8792（1024-65535）；连接模式、显示卡片与配对均在插件主页配置。"
+            label={t("settingsPage.portLabel")}
+            hint={t("settingsPage.portHint")}
             initialValue={portDraft ?? String(values.directPort)}
             onChangeText={setPortDraft}
             placeholder="8792"
           />
           <SettingsAction
-            label="保存直连端口"
-            actionLabel="保存端口"
+            label={t("settingsPage.savePortLabel")}
+            actionLabel={t("settingsPage.savePortBtn")}
             onPress={() => {
               const parsed = Number(effectivePort);
               if (!Number.isInteger(parsed) || parsed < 1024 || parsed > 65535) {
-                toast.error("请输入 1024 到 65535 之间的整数端口");
+                toast.error(t("settingsPage.invalidPortToast"));
                 return;
               }
               void patchAndSave({ directPort: parsed }).then((ok) => {
@@ -220,39 +225,43 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
             }}
           />
           <SettingsAction
-            label="恢复默认设置"
-            hint="重置连接模式、端口、显示订阅与自定义名称（不删除已配对设备与密文凭据）"
-            actionLabel="重置"
+            label={t("settingsPage.resetLabel")}
+            hint={t("settingsPage.resetHint")}
+            actionLabel={t("settingsPage.resetBtn")}
             onPress={() => void handleResetAll()}
           />
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="云端快照凭据（仅保存在本机 0600 文件）">
+      <SettingsSection title={t("settingsPage.sectionCloudCreds")}>
         <SettingsCard>
           {values.cloudProvider === "github-gist" ? (
             <>
               <SettingsInput
                 key={`gh-token-${secretEpoch}`}
-                label="GitHub Token（仅需 gist 权限）"
+                label={t("settingsPage.ghTokenLabel")}
                 hint={
                   cloud?.hasPushToken
-                    ? "当前已保存；Gist ID 与推送开关请在插件主页「云端」下配置。"
-                    : "GitHub Secret Gist 为未列出（unlisted）链接，知道链接即可读取脱敏 JSON。"
+                    ? t("settingsPage.ghTokenHintSaved")
+                    : t("settingsPage.ghTokenHintUnset")
                 }
                 initialValue=""
                 secureTextEntry
                 onChangeText={setGithubTokenDraft}
-                placeholder="ghp_... 或 github_pat_..."
+                placeholder={t("settingsPage.ghTokenPlaceholder")}
               />
               <SettingsAction
-                label={cloud?.hasPushToken && !githubTokenDraft.trim() ? "清除 GitHub Token" : "保存 GitHub Token"}
+                label={
+                  cloud?.hasPushToken && !githubTokenDraft.trim()
+                    ? t("settingsPage.ghClearLabel")
+                    : t("settingsPage.ghSaveLabel")
+                }
                 actionLabel={
                   githubTokenDraft.trim()
-                    ? "保存 Token"
+                    ? t("settingsPage.saveTokenBtn")
                     : cloud?.hasPushToken
-                      ? "清除 Token"
-                      : "保存 Token"
+                      ? t("settingsPage.clearTokenBtn")
+                      : t("settingsPage.saveTokenBtn")
                 }
                 onPress={() => {
                   const trimmed = githubTokenDraft.trim();
@@ -260,7 +269,7 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
                     if (cloud?.hasPushToken) {
                       secretMutation.mutate({ githubToken: null });
                     } else {
-                      toast.error("请输入 GitHub Token");
+                      toast.error(t("settingsPage.enterGhTokenToast"));
                     }
                     return;
                   }
@@ -272,30 +281,34 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
             <>
               <SettingsInput
                 key={`wh-push-${secretEpoch}`}
-                label="Webhook Push Bearer Token（可选）"
-                hint={cloud?.hasPushToken ? "当前已保存" : "未设置"}
+                label={t("settingsPage.whPushLabel")}
+                hint={cloud?.hasPushToken ? t("settingsPage.savedTag") : t("settingsPage.unsetTag")}
                 initialValue=""
                 secureTextEntry
                 onChangeText={setPushTokenDraft}
-                placeholder="可选鉴权令牌"
+                placeholder={t("settingsPage.whPushPlaceholder")}
               />
               <SettingsInput
                 key={`wh-pull-${secretEpoch}`}
-                label="Webhook Pull Bearer Token（可选）"
-                hint={cloud?.hasPullToken ? "当前已保存" : "留空则复用 Push Token"}
+                label={t("settingsPage.whPullLabel")}
+                hint={
+                  cloud?.hasPullToken
+                    ? t("settingsPage.savedTag")
+                    : t("settingsPage.whPullPlaceholder")
+                }
                 initialValue=""
                 secureTextEntry
                 onChangeText={setPullTokenDraft}
-                placeholder="留空则复用 Push Token"
+                placeholder={t("settingsPage.whPullPlaceholder")}
               />
               <SettingsAction
-                label="保存 / 清除 Webhook Token"
+                label={t("settingsPage.whSaveClearLabel")}
                 actionLabel={
                   pushTokenDraft.trim() || pullTokenDraft.trim()
-                    ? "保存 Token"
+                    ? t("settingsPage.saveTokenBtn")
                     : cloud?.hasPushToken || cloud?.hasPullToken
-                      ? "清除全部"
-                      : "保存 Token"
+                      ? t("settingsPage.clearAllBtn")
+                      : t("settingsPage.saveTokenBtn")
                 }
                 onPress={() => {
                   const push = pushTokenDraft.trim();
@@ -307,7 +320,7 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
                         webhookPullToken: null,
                       });
                     } else {
-                      toast.error("请输入 Push 或 Pull Token");
+                      toast.error(t("settingsPage.enterWhTokenToast"));
                     }
                     return;
                   }
@@ -322,35 +335,41 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="外部配额 JSON 源（可选高级）">
+      <SettingsSection title={t("settingsPage.sectionExtraFeed")}>
         <SettingsCard>
           <SettingsInput
             key={`extra-url-${formEpoch}`}
-            label="外部配额 JSON 源 URL"
-            hint="本机网关请优先填 http://127.0.0.1:<端口>/v1（支持自动发现同源 /quotas 接口）；非本机地址遇 401 请填写 Bearer Token，留空即禁用。"
+            label={t("settingsPage.extraUrlLabel")}
+            hint={t("settingsPage.extraUrlHint")}
             initialValue={extraUrlDraft ?? values.extraQuotaUrl}
             onChangeText={setExtraUrlDraft}
             placeholder="http://127.0.0.1:3425/v1"
           />
           <SettingsInput
             key={`extra-tok-${secretEpoch}`}
-            label="外部配额源 Bearer Token（可选）"
-            hint={extra?.hasExtraFeedToken ? "当前已保存（填新值点「保存并测试」可覆盖）" : "本机或无鉴权接口无需填写"}
+            label={t("settingsPage.extraTokenLabel")}
+            hint={
+              extra?.hasExtraFeedToken
+                ? t("settingsPage.extraTokenHintSaved")
+                : t("settingsPage.extraTokenHintUnset")
+            }
             initialValue=""
             secureTextEntry
             onChangeText={setExtraTokenDraft}
-            placeholder="可选鉴权令牌"
+            placeholder={t("settingsPage.extraTokenPlaceholder")}
           />
           <SettingsAction
-            label="保存并测试外部配额源"
+            label={t("settingsPage.extraTestLabel")}
             hint={extraActionHint}
-            actionLabel={testMutation.isPending ? "测试中..." : "保存并测试"}
+            actionLabel={
+              testMutation.isPending ? t("settingsPage.testingBtn") : t("settingsPage.saveAndTestBtn")
+            }
             onPress={() => void handleSaveAndTestExtraFeed()}
           />
           {extra?.hasExtraFeedToken ? (
             <SettingsAction
-              label="清除已保存的外部源 Token"
-              actionLabel="清除 Token"
+              label={t("settingsPage.extraClearTokenLabel")}
+              actionLabel={t("settingsPage.clearTokenBtn")}
               onPress={() => secretMutation.mutate({ extraQuotaToken: null })}
             />
           ) : null}
