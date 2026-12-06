@@ -138,11 +138,20 @@ test("DirectHttpController serves pairing, session exchange, bearer overview, an
     const badHost = await rawHttpGet(status.port, "/health", "evil.example.com:8792");
     assert.equal(badHost.status, 403);
 
-    // 4. Pairing HTML page & Scriptable download work with pairing code
+    // 4. Pairing HTML page in custom/HTTPS offers UsageWidget.js + SetupUsageWidget link;
+    //    LAN mode omits executable JS download link and uses Keychain-only SetupUsageWidget deep link.
     const pairHtmlRes = await fetch(`${base}/p/${encodeURIComponent(initialCode)}`);
     assert.equal(pairHtmlRes.status, 200);
     const pairHtml = await pairHtmlRes.text();
     assert.match(pairHtml, /UsageWidget\.js/);
+
+    settings.connectionMode = "lan";
+    const lanPairRes = await fetch(`${base}/p/${encodeURIComponent(initialCode)}`);
+    assert.equal(lanPairRes.status, 200);
+    const lanPairHtml = await lanPairRes.text();
+    assert.match(lanPairHtml, /SetupUsageWidget&amp;pair=/);
+    assert.equal(lanPairHtml.includes("/scriptable/UsageWidget.js"), false);
+    settings.connectionMode = "custom";
 
     const pairedScriptRes = await fetch(`${base}/scriptable/UsageWidget.js?code=${encodeURIComponent(initialCode)}`);
     assert.equal(pairedScriptRes.status, 200);

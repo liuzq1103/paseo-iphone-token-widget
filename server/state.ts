@@ -27,6 +27,8 @@ export interface StoredSecrets {
   githubToken?: string;
   webhookPushToken?: string;
   webhookPullToken?: string;
+  extraQuotaToken?: string;
+  zhipuApiKey?: string;
 }
 
 export interface CloudMetaState {

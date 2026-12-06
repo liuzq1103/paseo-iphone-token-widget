@@ -14,9 +14,10 @@ import {
 import { WidgetSettingsSchema, widgetSettings, type WidgetSettings } from "./shared/settings";
 import type { WidgetStatusPayload } from "./shared/types";
 import { CloudSnapshotPusher, buildCloudStatus } from "./server/cloudPush";
-import { UsageCollector } from "./server/collector";
+import { UsageCollector, displayFromSettings, orderAllCards } from "./server/collector";
 import { DirectHttpController } from "./server/httpServer";
 import { renderQrSvg } from "./server/qr";
+import { fetchExternalQuotaFeed, fetchZhipuQuota } from "./server/quotas";
 import {
   addDevice,
   deleteDevice,
@@ -87,6 +88,7 @@ export default function contribute(server: PluginServerContext) {
     tokenCacheFile,
     getPaseoApi: () => daemonApi,
     getSettings: () => activeSettings,
+    getSecrets: () => getStateSync().secrets,
     onUpdated: () => {
       if (activeSettings.cloudEnabled) {
         void cloudPusher.push(false);
@@ -147,10 +149,19 @@ export default function contribute(server: PluginServerContext) {
 
   const unsubSettings = settingsHandle.subscribe((next) => {
     if (next.status !== "ready" || disposed) return;
+    const prev = activeSettings;
     activeSettings = next.values;
     collector.reschedule();
     cloudPusher.reschedule();
     void httpController.syncBinding();
+    const extraChanged =
+      prev.extraQuotaUrl !== next.values.extraQuotaUrl ||
+      prev.zhipuRegion !== next.values.zhipuRegion;
+    if (extraChanged) {
+      void collector.refresh(false);
+    } else if (activeSettings.cloudEnabled) {
+      void cloudPusher.push(false);
+    }
   });
 
   const unhookTurn = server.addHook("agent.turn.after", async (_payload, ctx) => {
@@ -186,7 +197,7 @@ export default function contribute(server: PluginServerContext) {
       const encoded = Buffer.from(JSON.stringify(cfg), "utf8").toString("base64url");
       return {
         pairingPayload: `scriptable:///run?scriptName=SetupUsageWidget&cfg=${encoded}`,
-        targetLabel: `GitHub Private Gist (${cloud.gistId})`,
+        targetLabel: `GitHub Secret Gist (unlisted: ${cloud.gistId})`,
         containsSecret: true,
       };
     }
@@ -234,11 +245,18 @@ export default function contribute(server: PluginServerContext) {
       qrContainsSecret = false;
     }
 
+    const overview = collector.projectOverview();
+    const allOrdered = orderAllCards(
+      collector.allSubscriptions(),
+      displayFromSettings(activeSettings),
+    );
     return {
-      overview: collector.projectOverview(),
-      allSubscriptions: collector.allSubscriptions(),
+      overview,
+      allSubscriptions: allOrdered,
+      shownIds: overview.subscriptions.map((card) => card.id),
       direct,
       cloud,
+      extraQuota: collector.extraQuotaStatus(),
       devices: deviceList(current),
       qrSvg: pairingPayload ? renderQrSvg(pairingPayload) : "",
       qrTargetLabel,
@@ -327,12 +345,29 @@ export default function contribute(server: PluginServerContext) {
           current.secrets.webhookPullToken = input.webhookPullToken.trim();
         }
       }
+      if (input.extraQuotaToken !== undefined) {
+        if (input.extraQuotaToken === null || !input.extraQuotaToken.trim()) {
+          delete current.secrets.extraQuotaToken;
+        } else {
+          current.secrets.extraQuotaToken = input.extraQuotaToken.trim();
+        }
+      }
+      if (input.zhipuApiKey !== undefined) {
+        if (input.zhipuApiKey === null || !input.zhipuApiKey.trim()) {
+          delete current.secrets.zhipuApiKey;
+        } else {
+          current.secrets.zhipuApiKey = input.zhipuApiKey.trim();
+        }
+      }
       await saveState();
       const cloud = buildCloudStatus(activeSettings, current.secrets, current.cloudMeta);
+      const extraQuota = collector.extraQuotaStatus();
       return {
         ok: true,
         hasPushToken: cloud.hasPushToken,
         hasPullToken: cloud.hasPullToken,
+        hasExtraFeedToken: extraQuota.hasExtraFeedToken,
+        hasZhipuKey: extraQuota.hasZhipuKey,
       };
     }),
   );
@@ -345,6 +380,66 @@ export default function contribute(server: PluginServerContext) {
       }
       if (target === "cloud-pull") {
         return cloudPusher.testPull();
+      }
+      if (target === "extra-quota") {
+        const startedAt = Date.now();
+        const current = getStateSync();
+        try {
+          const cards = await fetchExternalQuotaFeed(
+            activeSettings.extraQuotaUrl,
+            current.secrets.extraQuotaToken,
+          );
+          await collector.refresh(false);
+          const labels = cards.map((c) => c.label).join(", ");
+          return {
+            ok: true,
+            latencyMs: Date.now() - startedAt,
+            detail: cards.length
+              ? `Fetched ${cards.length} card(s): ${labels}`
+              : "Feed reachable, but returned 0 cards.",
+          };
+        } catch (error) {
+          return {
+            ok: false,
+            latencyMs: Date.now() - startedAt,
+            detail: "External quota feed check failed.",
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      }
+      if (target === "zhipu-quota") {
+        const startedAt = Date.now();
+        const current = getStateSync();
+        if (activeSettings.zhipuRegion === "disabled") {
+          return {
+            ok: false,
+            latencyMs: Date.now() - startedAt,
+            detail: "Select a Zhipu / Z.ai region first.",
+            error: "Zhipu region is disabled.",
+          };
+        }
+        try {
+          const card = await fetchZhipuQuota(
+            activeSettings.zhipuRegion,
+            current.secrets.zhipuApiKey || "",
+          );
+          await collector.refresh(false);
+          return {
+            ok: Boolean(card),
+            latencyMs: Date.now() - startedAt,
+            detail: card
+              ? `${card.label}: ${card.windows.map((w) => `${w.label} ${w.remainingPercent ?? "-"}%`).join(" / ")}`
+              : "No active quota limits returned.",
+            error: card ? undefined : "No quota windows returned by API.",
+          };
+        } catch (error) {
+          return {
+            ok: false,
+            latencyMs: Date.now() - startedAt,
+            detail: "Zhipu quota API check failed.",
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
       }
       // target === "direct"
       const startedAt = Date.now();
@@ -369,7 +464,7 @@ export default function contribute(server: PluginServerContext) {
           return {
             ok: true,
             latencyMs: Date.now() - startedAt,
-            detail: `${probeUrl} -> ${json.service || "ok"} (v${json.version || "1.0.0"})`,
+            detail: `${probeUrl} -> ${json.service || "ok"} (v${json.version || "1.1.0"})`,
           };
         } finally {
           clearTimeout(timer);

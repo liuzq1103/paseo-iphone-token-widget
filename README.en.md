@@ -2,7 +2,7 @@
 
 A lightweight **Paseo plugin** that surfaces live AI subscription quotas and local coding-agent token usage directly on your **iPhone home screen via Scriptable widgets**.
 
-Instead of adding another heavy in-app chart dashboard inside Paseo, this plugin focuses on quick glances from iOS: **QR-code pairing, Tailscale/LAN direct HTTP JSON access, and an optional sanitized cloud snapshot push for iPhones without Tailscale**.
+Instead of adding another heavy in-app chart dashboard inside Paseo, this plugin lets you **control what your iPhone widgets display straight from your desktop Paseo UI**: choose which subscriptions appear on medium/large widgets, drag-to-reorder cards, pick the small widget's default card, rename card labels, switch remaining vs. used percentages, and tune refresh intervals.
 
 [中文文档 (README.md)](README.md) · [Plugin Overview](OVERVIEW.md)
 
@@ -10,65 +10,54 @@ Instead of adding another heavy in-app chart dashboard inside Paseo, this plugin
 
 ## Key Features
 
-- **100% Native Paseo Quota Collection**: Reads subscription windows and plan status directly from Paseo (`paseo.providers.listUsage()` with automatic `paseo usage ls --json` CLI fallback), stripping email `@domain` suffixes before caching or rendering.
-- **Incremental Local Token Aggregation**: Scans local coding-agent transcripts on the Paseo host (Claude Code, Codex CLI, Antigravity, Pi, OMP) with mtime/size digest caching, streaming-chunk deduplication, and cumulative delta tracking for daily totals, rolling 7-day trends, cache hit ratios, and model/provider rankings.
-- **Dual-Mode iPhone Connectivity**:
-  - **Primary (Direct: Tailscale / LAN / Custom HTTPS)**: Exposes a minimal phone-facing HTTP server (default port `8792`) with one-time 10-minute `/p/<code>` pairing codes, SHA-256 hashed per-device Bearer tokens, and optional lightweight mobile web dashboard (`/`).
-  - **Fallback (No-Tailscale Cloud Snapshot Push)**: Paseo's official relay (`relay.paseo.sh`) uses WebSocket + `Noise_NK` encryption handshakes that cannot be executed directly by iOS WidgetKit extensions during background Scriptable refreshes. For iPhones without Tailscale, you can enable optional HTTPS push of a strictly desensitized JSON snapshot to a **GitHub Private Gist** or a **custom HTTPS Webhook/Worker**, allowing Scriptable to refresh cleanly via standard HTTPS `GET`.
-- **Focused Paseo UI**: Clean sidebar view built strictly with Paseo cross-platform React Native components (`theme.colors.*`, responsive `layout.compact`), offering mode switching, inline QR SVG pairing, Scriptable script copy buttons, live quota/token preview, connection probe tests, and per-device revocation.
+- **Desktop Remote Controls for iPhone Widgets**:
+  - **Subscription Visibility & Follow Mode**: Check/uncheck subscriptions to control medium/large widgets and mobile web view, switch between "Follow all Paseo subscriptions (remembering unchecked exclusions)" and manual pick, while keeping at least one visible card.
+  - **Drag & Button Reordering**: Drag the `⋮⋮` handle or use up/down controls to reorder cards across iPhone widgets and the mobile dashboard.
+  - **Small Widget Picker, Direction & Custom Names**: Pick the small widget's target card (`auto` or a specific subscription), toggle `remaining` vs. `used` percent globally, set custom display labels inline, and pick refresh frequency (`smart`, `1m`, `2m`, `5m`).
+- **Native Paseo Quotas + Multi-Vendor UsageSource Compatibility + Fault Tolerance**:
+  - Reads Paseo native usage (`paseo.providers.listUsage()` + `paseo usage ls --refresh --json` for force-refreshes) and strips `@domain` emails.
+  - Seamlessly normalizes multi-vendor Paseo UsageSource plugins (such as [`kogekiplay/paseo-magpie`](https://github.com/kogekiplay/paseo-magpie), including Chinese periods `5 小时`/`每周`, per-account cards, and aggregate `总额度` cards) and automatically rescues failing built-in cards for matching accounts.
+  - Per-card last-good preservation ensures a transient `fetch failed` error on one provider marks that card stale instead of blanking out existing quota windows.
+- **Optional Supplemental Quota Sources (Opt-In, Disabled by Default)**:
+  - **External Quota JSON Feed**: Configure an optional local or HTTPS JSON quota feed URL (and optional Bearer token) under **Plugin Settings** to include forwarded accounts.
+  - **Direct Zhipu GLM / Z.ai Quota**: When routing GLM models under Claude without a native Paseo UsageSource plugin, enable Zhipu BigModel (`open.bigmodel.cn`) or `api.z.ai` in Settings with your API key.
+- **Incremental Local Token Aggregation**: Scans local coding-agent logs (Claude Code, Codex CLI, Antigravity, Pi, OMP) for today totals, rolling 7-day totals, cache hit ratios, trends, and rankings.
+- **Safe Dual-Mode iPhone Connectivity**:
+  - **Primary (Direct: Tailscale / LAN / Custom HTTPS)**: Lightweight HTTP JSON server (default port `8792`) with one-time 10-minute `/p/<code>` pairing codes and per-device SHA-256 hashed Bearer tokens. Both Scriptable scripts ship in this repository; `SetupUsageWidget.js` only validates JSON endpoints and writes Keychain configuration (it never downloads or writes executable JavaScript over LAN HTTP).
+  - **Fallback (No-Tailscale Cloud Snapshot Push)**: Because Paseo's official relay (`relay.paseo.sh`) uses WebSocket + `Noise_NK` encryption that iOS WidgetKit background refreshes cannot run, opt-in Cloud Snapshot mode pushes sanitized JSON to an **unlisted GitHub secret Gist** (`public: false` — readable by anyone with the link) or an authenticated **custom HTTPS Webhook**.
+
+## Troubleshooting `fetch failed` on Windows Proxies
+
+If you run a local proxy (e.g., `HTTP_PROXY=http://127.0.0.1:7890`) on Windows, Node `fetch()` inside Paseo's daemon only reads proxy environment variables when **`NODE_USE_ENV_PROXY=1`** is set (or TUN mode is enabled in your proxy client). Setting `NODE_USE_ENV_PROXY=1` and restarting Paseo resolves upstream timeouts such as `codex: fetch failed`. Meanwhile, this plugin retries `--refresh` once and preserves the last valid windows.
 
 ## Installation
 
 Install directly from GitHub:
 
 ```bash
-paseo plugin add git:liuzq1103/paseo-iphone-token-widget --ref v1.0.0
+paseo plugin add git:liuzq1103/paseo-iphone-token-widget --ref v1.1.0
 ```
 
-Or install from a local checkout for development:
+Or install from a local checkout:
 
 ```bash
 paseo plugin install /path/to/paseo-iphone-token-widget
 ```
 
-## Pairing Your iPhone Widget
+## Pairing & Usage
 
-### Option A: Direct Mode (Tailscale / LAN / Custom HTTPS)
-
-1. Open **iPhone Token Widget** from the Paseo sidebar footer or Command Center.
-2. Select **Tailscale Direct** (recommended) or **LAN Direct**.
-3. Scan the pairing QR code with your iPhone Camera to open `/p/<code>`, download `UsageWidget.js`, share it to **Scriptable**, and run it once (or copy `UsageWidget.js` directly from the Paseo plugin screen).
-4. Add a Small, Medium, or Large Scriptable widget on your iPhone home screen and choose `UsageWidget`.
-
-### Option B: Cloud Snapshot Mode (Without Tailscale)
-
-1. Open **Plugin Settings** inside the Paseo plugin screen and switch Connection Mode to **Cloud Snapshot**.
-2. Choose either:
-   - **GitHub Private Gist**: Provide a GitHub PAT with `gist` scope (leave Gist ID blank on first run to create a private Gist automatically).
-   - **Custom HTTPS Webhook / Worker**: Provide your HTTPS push URL, optional pull URL, and Bearer tokens.
-3. Click **Push Snapshot** and **Test Cloud Pull**, then copy `UsageWidget.js` into Scriptable on your iPhone.
-
-## Scriptable Widget Parameters
-
-| Widget Size | Parameter Example | Behavior |
-| --- | --- | --- |
-| Small | `claude` / `codex` / `antigravity` | Focus on that provider's primary quota window and today's tokens |
-| Small multi-account | `antigravity@work` | Select a specific account under a provider |
-| Usage direction | `codex\|used` or `remaining` | Show consumed percentage instead of remaining (or force remaining) |
-| Medium / Large pagination | `page=2` or `page=2\|used` | Display page 2 when more than 6 subscriptions exist |
-
-## Security & Data Handling
-
-- One-time pairing codes expire after 10 minutes and rotate immediately upon successful `/api/v1/session` exchange.
-- Device Bearer tokens are stored host-side exclusively as SHA-256 hashes under `~/.paseo/plugin-data/iphone-token-widget/state.json` (`0600`) and can be revoked per device from Paseo.
-- Direct mode blocks invalid `Host` headers, untrusted cross-origin browser requests, and plaintext `http://` public URLs.
-- Cloud Snapshot mode (`sanitizeForCloud`) strips account names, raw hostnames, and error strings before uploading over HTTPS.
+1. Open **iPhone Token Widget** from Paseo's sidebar footer or Command Center.
+2. Select **Tailscale Direct** (recommended), **LAN Direct**, **Custom HTTPS**, or **Cloud Snapshot** (in Settings for iPhones without Tailscale).
+3. Configure visible subscriptions, order, names, and small-widget card on the right panel.
+4. Copy the shipped `UsageWidget.js` from the Paseo plugin screen into Scriptable on your iPhone (or scan the Tailscale/HTTPS QR code; LAN mode pairs Keychain credentials only via `SetupUsageWidget.js` without downloading code over plaintext HTTP), then add a Small, Medium, or Large Scriptable widget on your home screen.
 
 ## Development & Verification
 
 ```bash
 npm install
-npm run build
+npm run typecheck
+npm run lint
+npm test
 ```
 
 ## License & Attribution

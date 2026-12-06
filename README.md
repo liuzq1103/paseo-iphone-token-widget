@@ -2,25 +2,46 @@
 
 将 **Paseo** 宿主采集到的各 AI 订阅剩余配额与本地真实 Token 用量，实时同步到 **iPhone Scriptable 桌面小组件** 的轻量插件。
 
-不同于在桌面端堆叠复杂图表大盘，本插件专注于移动端高频看数体验：**手机相机扫码即配对、原生支持 Tailscale/局域网直连，并为未安装 Tailscale 的 iPhone 提供可选的私有云端 HTTPS 快照兜底**。
+专注移动端看数体验与桌面端集中控屏：**无需在手机端折腾脚本参数，直接在电脑 Paseo 页面勾选要显示的订阅、拖拽排顺序、指定小号组件卡片、自定义显示别名与刷新频率，保存后手机下一次刷新即同步生效**。
 
 ![Paseo iPhone Token Widget 预览](assets/preview.png)
 
 ## 核心特性
 
-- **100% Paseo 原生配额源**：直接读取 Paseo 内置订阅配额接口（`paseo.providers.listUsage()` + `paseo usage ls --json` 自动回退），自动兼容 Claude、Codex、Antigravity、MiniMax、GLM 等各订阅源，自动剔除账号邮箱域名后缀。
-- **本地真实 Token 增量统计**：带缓存扫描本机 Claude Code、Codex CLI、Antigravity、Pi 与 OMP 的会话日志，精确去重流式分片与累计计数，输出今日/近 7 日 Token 总量、缓存命中率、7 日趋势与模型排行。
-- **双模式安全连接（兼顾有/无 Tailscale 用户）**：
-  - **主模式 · 直连模式（Tailscale / 局域网 / 自定义 HTTPS）**：在 Daemon 宿主机暴露轻量 HTTP JSON 服务（默认端口 `8792`），提供 10 分钟一次性扫码配对链路 `/p/<code>` 与按设备隔离的 SHA-256 只读 Bearer 令牌。
-  - **兜底模式 · 云端快照推送（无需 Tailscale）**：Paseo 官方中转（`relay.paseo.sh`）基于 WebSocket + `Noise_NK` 端到端加密握手通信，iOS WidgetKit 桌面小组件在后台短暂唤醒时无法稳定执行长连接 Noise 握手。因此本插件额外提供**可选、默认关闭的云端快照推送**：将严格脱敏的只读 JSON（剔除邮箱、主机名、报错详情）定时推送到你自己的 **GitHub Private Gist** 或 **自定义 HTTPS Webhook / Worker**，让不装 Tailscale 的 iPhone 也能通过标准 HTTPS GET 流畅刷新桌面小组件。
-- **轻量 Paseo 客户端页面**：聚焦于连接模式切换、内嵌 SVG 一键配对二维码、Scriptable 脚本与配对参数一键复制、实时额度摘要与连接探活，完整适配 Paseo 深色/浅色主题及移动端紧凑布局。
+- **桌面端全量控制手机端展示**（与原小组件配置习惯对齐）：
+  - **显示哪些订阅**：勾选决定中/大号组件与移动网页端显示的卡片，支持「✓ 全部订阅（跟随 Paseo 自动增删，并记住手动取消勾选的项）」与「仅显示已勾选订阅」两种模式（保底至少保留 1 张）。
+  - **拖拽排序 / 上下调整**：拖动 `⋮⋮` 把手或点击 `↑` `↓`，决定 iPhone 中/大号小组件与移动网页的展示顺序。
+  - **小号组件控制与数字方向**：电脑端直接点击选择小号组件默认卡片（或选「跟着第一个有数的」），一键切换全尺寸小组件显示「剩余 %」或「已用 %」。
+  - **自定义别名与更新节奏**：行内输入框随时修改卡片在手机上的显示名称；一键切换「智能更新 / 每 1 / 2 / 5 分钟」刷新频率，并自动同步触发云端快照推送。
+- **Paseo 原生配额源 + 多供应商聚合插件兼容 + 异常容错**：
+  - 优先读取 Paseo 守护进程配额，点「刷新订阅 / 刷新数据」强制调用 `paseo usage ls --refresh --json` 重新向各厂商拉取。
+  - 原生兼容 [`kogekiplay/paseo-magpie`](https://github.com/kogekiplay/paseo-magpie) 等多供应商 Paseo UsageSource 插件输出的中文时段（`5 小时` / `7 天` / `每周`）与多账号 / 聚合卡（如 `Zhipu GLM`、`ChatGPT · alice`、`ChatGPT · 总额度`），并能自动用健康的多供应商账号救回失败的内置卡片。
+  - 当某个订阅临时报错（例如 `fetch failed`）时，自动保留该卡片最近一次有效的配额窗口并标灰「上次缓存」，避免手机桌面突然变白。
+- **可选补充配额源（中转转发 / 智谱直连，默认关闭）**：
+  - 若不想安装其他网关插件，也可以在「插件设置 → 补充配额源」直接填入本地/HTTPS 外部 JSON 配额源 URL 或 **智谱 GLM / Z.ai 直连 API Key**，把 Claude 等渠道下通过转发使用的智谱 Coding Plan 额度一并同步到 iPhone。
+- **本地真实 Token 增量统计**：增量扫描 Claude Code、Codex CLI、Antigravity、Pi 与 OMP 本地会话日志，输出今日 / 近 7 日 Token 总量、缓存命中率与模型排行。
+- **安全的 iPhone 双模式连接（兼顾有/无 Tailscale 用户）**：
+  - **主模式 · Tailscale / 局域网 / 自定义 HTTPS 直连**：默认端口 `8792`，10 分钟一次性扫码配对链路 `/p/<code>` + 按设备 SHA-256 隔离的只读 Bearer 令牌。两个 Scriptable 脚本均随插件源码直接分发，`SetupUsageWidget.js` 仅验证 JSON 与写入 Keychain，**绝不经局域网明文 HTTP 下载可执行脚本**。
+  - **兜底模式 · 无 Tailscale 云端快照推送**：Paseo 官方中转（`relay.paseo.sh`）基于 WebSocket + `Noise_NK` 加密握手，无法由 iOS Scriptable WidgetKit 后台刷新直接轮询。可按需开启 **GitHub Secret Gist（未列出链接，凭 URL 可读脱敏 JSON）** 或 **自定义 HTTPS Webhook（支持 Bearer Token 严格鉴权，推荐用于高敏感场景）**。
+
+## 常见问题排查
+
+### 1. 如何查看通过中转网关（如在 Claude 下接入智谱 GLM）使用的配额？
+
+有两种做法，任选其一：
+1. **推荐（Paseo 原生生态联动）**：在 Paseo 中同时安装 [`kogekiplay/paseo-magpie`](https://github.com/kogekiplay/paseo-magpie)，由它向 Paseo 原生注册 `Zhipu GLM`、`MiniMax (China)` 及多账号 ChatGPT 配额并展示每轮真实路由；本插件升级后可自动识别其中文时间窗口、账号卡与「总额度」卡并同步至 iPhone，无需重复配置。
+2. **仅使用本插件**：打开本插件右上角 **「插件设置 → 补充配额源」**，开启「智谱 GLM / Z.ai 直连配额」并填入 API Key，或配置本地/HTTPS 外部配额 JSON 源，效果完全一致。
+
+### 2. 为什么 Codex 等外网订阅有时会在 Paseo 报 `fetch failed`？
+
+在 Windows 上如果开启了本地代理（如 `127.0.0.1:7890`），Paseo 守护进程内的 Node 原生 `fetch()` 只有在设置了环境变量 **`NODE_USE_ENV_PROXY=1`**（或代理客户端开启 TUN 模式）时才会经过代理，否则会直连 `https://chatgpt.com/backend-api/wham/usage` 并超时报错。在系统环境变量添加 `NODE_USE_ENV_PROXY=1` 后重启 Paseo 即可根本解决；同时本插件会自动保留上一次有效配额窗口并触发后台 `--refresh` 重试。
 
 ## 安装插件
 
 通过 Git 安装指定版本（推荐）：
 
 ```bash
-paseo plugin add git:liuzq1103/paseo-iphone-token-widget --ref v1.0.0
+paseo plugin add git:liuzq1103/paseo-iphone-token-widget --ref v1.1.0
 ```
 
 或在本地开发调试时直接安装工作区目录：
@@ -35,55 +56,38 @@ paseo plugin install /path/to/paseo-iphone-token-widget
 
 ### 方案 A：直连模式（Tailscale / 同局域网 / 自定义 HTTPS）
 
-1. 在 Paseo 侧边栏底部点击 **「iPhone 额度小组件」**（或在命令中心搜索打开）。
-2. 在页面顶部选择 **Tailscale 直连**（推荐）或 **局域网直连**。
-   - 如宿主机已登录 Tailscale，插件会自动识别 `100.x.y.z` 尾网地址与在线 iOS 设备，并仅监听该尾网接口，不暴露给公网。
-3. 使用 iPhone 原生相机扫描页面中的二维码（`/p/<code>`），浏览器会打开一键安装页面：
-   - 点击 **下载 `UsageWidget.js`** -> 在「文件」中分享 -> 用 **Scriptable** 打开保存为 `UsageWidget`。
-   - 或在插件页点击 **复制 `UsageWidget.js`**，在 Scriptable 新建名为 `UsageWidget` 的脚本粘贴保存后运行一次。
-4. 首次运行会自动使用脚本中内嵌的一次性配对码向 `/api/v1/session` 换取只读 Bearer 令牌并安全存入 iOS **Keychain**。
-5. 回到 iPhone 主屏幕长按空白处 -> **+** -> 搜索 **Scriptable** -> 选择小/中/大尺寸 -> Script 选择 `UsageWidget`。
+1. 在 Paseo 侧边栏底部点击 **「iPhone 额度小组件」**，在左侧选择 **Tailscale 直连**（推荐）或 **局域网直连**，在右侧配置好要展示的订阅、顺序、名称和小号组件卡片。
+2. 在插件页点击 **「复制 `UsageWidget.js` (含当前配置)」** 粘贴到 iPhone **Scriptable** 中新建名为 `UsageWidget` 的脚本并保存；若使用「局域网直连」，也可提前复制 `SetupUsageWidget.js` 至 Scriptable，再用相机扫码一键写入 Keychain 令牌。
+3. 在 Scriptable 中运行一次完成配对后，长按 iPhone 主屏幕添加 Scriptable 小组件并选择 `UsageWidget`（Parameter 留空即全权跟随电脑端配置）。
 
-> 直连模式同样支持点开 Scriptable 小组件直接跳转到内置的轻量移动网页视图（`/`），查看完整 7 日趋势与模型消耗明细。
+### 方案 B：无 Tailscale 兜底（GitHub Secret Gist 未列出链接 / 自定义 HTTPS Webhook）
 
-### 方案 B：无 Tailscale 兜底（GitHub Private Gist / 自定义 HTTPS Webhook）
+1. 在插件右上角进入 **「插件设置」**，将连接模式设为 **云端快照** 并启用定时推送，选择：
+   - **GitHub Secret Gist（未列出链接）**：提供带 `gist` 权限的 PAT；请注意 Secret Gist 凭链接即可读（快照本身已脱敏去除邮箱与主机名）。
+   - **自定义 HTTPS Webhook**：填入你的 HTTPS 推/拉端点与 Bearer Token（支持严格只读鉴权）。
+2. 点击 **立即推送快照** 和 **测试云端拉取** 验证通过。
+3. 在插件主页点击 **复制 `UsageWidget.js` (含当前配置)** 粘贴到 Scriptable（或运行 `SetupUsageWidget` 写入 Keychain），桌面添加组件即可使用。
 
-1. 打开插件右上角 **「插件设置」**：
-   - 将连接模式切换为 **云端快照（无 Tailscale）** 并开启 **云端快照推送**。
-   - **GitHub Private Gist（零自建成本）**：填入具有 `gist` 权限的 GitHub Personal Access Token（首次推送可留空 Gist ID，插件会自动创建**私有** Gist 并记住 ID）。
-   - **自定义 HTTPS Webhook / Worker**：填入支持接收 `POST`/`PUT` 快照的 HTTPS 推送地址与只读 `GET` 拉取地址（如 Cloudflare Worker + KV），可分别配置 Bearer 鉴权令牌。
-2. 点击 **立即推送一次** 并执行 **测试云端拉取**，确认返回绿色的 `schemaVersion: 1` 校验通过。
-3. 回到插件主界面选择以下任一方式配置 iPhone：
-   - 在插件页点击 **「复制 `UsageWidget.js`」**（脚本内已安全写入云端读取配置），粘贴进 iPhone 的 Scriptable，或
-   - 若已在 iPhone 上安装 `UsageWidget`，用相机扫描「云端配置更新二维码」，通过 `scriptable:///run?scriptName=SetupUsageWidget&cfg=...` 一键更新 Keychain。
+## Scriptable 小组件参数覆盖（可选）
 
-## Scriptable 小组件参数指南
-
-长按桌面小组件 -> **编辑小组件** -> **Parameter**：
+通常无需填写 Parameter，电脑端改完保存后手机下次刷新即同步。如需在单个 iPhone 小组件上做个性化覆盖，可在 **编辑小组件 → Parameter** 中填写：
 
 | 小组件尺寸 | Parameter 示例 | 效果 |
 | --- | --- | --- |
-| 小号（Small） | `claude` / `codex` / `antigravity` | 显示对应订阅的主配额窗口与今日 Token |
-| 小号多账号 | `antigravity@work` | 指定同一服务商下的某个账号卡片 |
-| 显示已用比例 | `codex\|used` 或 `used` | 切换为显示「已用 %」（默认显示「剩余 %」） |
-| 恢复剩余比例 | `remaining` | 强制以「剩余 %」展示（覆盖插件默认设置） |
-| 中/大号翻页 | `page=2` 或 `page=2\|used` | 当订阅卡片超过 6 张时切换到第 2 页 |
-
-## 安全边界与隐私设计
-
-- **一次性扫码配对码**：默认 10 分钟过期，一旦被手机消费或超过尝试次数即失效并自动轮换。
-- **只读最小权限令牌**：每台已配对设备分配独立的 256-bit 随机 Bearer 令牌，宿主机只以 SHA-256 哈希落盘（`~/.paseo/plugin-data/iphone-token-widget/state.json`，权限 `0600`），可在 Paseo UI 随时单台撤销。
-- **Host / Origin 校验与限流**：直连服务拒绝伪造 `Host` 与跨站浏览器请求，并限制公网明文 HTTP（自定义外部地址必须为 `https://` 或私有/Tailscale 网段）。
-- **云端严格脱敏**：`sanitizeForCloud()` 会强制剔除邮箱本地部分（如将 `Antigravity · work` 转为 `Antigravity #1`）、宿主机名与原始错误字符串，防止敏感信息出现在第三方云端存储。
+| 小号（Small） | `codex` / `glm` / `antigravity@work` | 临时覆盖该小号组件显示的订阅卡片 |
+| 显示口径覆盖 | `used` / `remaining` / `codex\|used` | 临时强制按已用或剩余百分比展示 |
+| 中/大号翻页 | `page=2` 或 `page=2\|used` | 勾选卡片超过 6 张时切换到第 2 页 |
 
 ## 本地开发与验证
 
 ```bash
 npm install
-npm run build   # 依次运行 TypeScript 类型检查、跨端审计 Lint 与全部单元/集成测试
+npm run typecheck
+npm run lint
+npm test
 ```
 
 ## 开源许可与致谢
 
 - [MIT License](LICENSE)
-- 部分移动端页面与 Scriptable 排版/配对交互参考并致谢上游开源项目 `magpie-page-token-widget`（MIT），详见 [NOTICE](NOTICE)；数据采集、Paseo 集成架构与无 Tailscale 云端快照兜底逻辑已全部基于 Paseo 插件规范独立重写实现。
+- 部分移动端网页与 Scriptable 排版/配对交互参考上游开源项目 `magpie-page-token-widget`（MIT），详见 [NOTICE](NOTICE)。

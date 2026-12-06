@@ -36,6 +36,9 @@ test("renderUsageWidgetScript injects direct, gist, and webhook configs cleanly"
 
   const setup = renderSetupUsageWidgetScript(9123);
   assert.match(setup, /const DEFAULT_PORT = 9123;/);
+  assert.equal(setup.includes("fm.writeString"), false);
+  assert.equal(setup.includes("/scriptable/UsageWidget.js"), false);
+  assert.match(setup, /queryParameters\.pair/);
   assert.doesNotThrow(() => new Function(`return (async () => {\n${setup}\n});`));
 });
 

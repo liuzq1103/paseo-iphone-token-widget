@@ -186,7 +186,7 @@ export class CloudSnapshotPusher {
             "User-Agent": "paseo-iphone-token-widget",
           },
           body: JSON.stringify({
-            description: "Paseo iPhone Token Widget snapshot (desensitized)",
+            description: "Paseo iPhone Token Widget snapshot (desensitized, unlisted secret Gist)",
             public: false,
             files: {
               [fileName]: { content: bodyText },
@@ -209,7 +209,7 @@ export class CloudSnapshotPusher {
         return {
           ok: true,
           latencyMs: this.clock() - start,
-          detail: existingId ? `Updated private Gist ${finalId}` : `Created private Gist ${finalId}`,
+          detail: existingId ? `Updated unlisted secret Gist ${finalId}` : `Created unlisted secret Gist ${finalId}`,
           gistId: finalId,
         };
       }
@@ -272,7 +272,7 @@ export class CloudSnapshotPusher {
         const gistId = (settings.gistId || meta.autoGistId || "").trim();
         const token = secrets.githubToken?.trim();
         if (!gistId) throw new Error("No Gist ID configured yet. Run Push Snapshot once first.");
-        if (!token) throw new Error("GitHub Personal Access Token is required to read private Gist.");
+        if (!token) throw new Error("GitHub Personal Access Token is required to read secret Gist.");
         const fileName = (settings.gistFileName || "paseo-usage-snapshot.json").trim();
         const response = await fetchWithTimeout(
           this.fetcher,

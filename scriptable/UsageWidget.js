@@ -1,5 +1,5 @@
 // UsageWidget · paseo-iphone-token-widget · MIT
-// Supports Paseo Direct mode (Tailscale / LAN / custom HTTPS) and Cloud Snapshot mode (GitHub Private Gist / HTTPS Webhook).
+// Supports Paseo Direct mode (Tailscale / LAN / custom HTTPS) and Cloud Snapshot mode (unlisted GitHub Secret Gist / HTTPS Webhook).
 // Widget parameter: a provider id for the small family (claude, codex, antigravity, minimax, glm),
 // optionally "|used" to show consumed instead of remaining percent (codex|used),
 // or "|remaining" to show what is left again.

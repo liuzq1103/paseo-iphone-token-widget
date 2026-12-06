@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { checkCloudUrl, checkExternalURL, isTrustedAddress } from "../server/network";
+import { checkCloudUrl, checkExternalURL, checkQuotaFeedUrl, isTrustedAddress } from "../server/network";
 
 test("checkExternalURL accepts empty string and https URLs", () => {
   const empty = checkExternalURL("   ");
@@ -63,4 +63,22 @@ test("isTrustedAddress recognizes tailnet CGNAT, RFC1918, loopback, and MagicDNS
   assert.equal(isTrustedAddress("my-pc.ts.net"), true);
   assert.equal(isTrustedAddress("8.8.8.8"), false);
   assert.equal(isTrustedAddress("example.com"), false);
+});
+
+test("checkQuotaFeedUrl allows local/private HTTP with paths and HTTPS anywhere, rejects public HTTP", () => {
+  const empty = checkQuotaFeedUrl(" ");
+  assert.equal(empty.ok, true);
+  if (empty.ok) assert.equal(empty.empty, true);
+
+  const localGateway = checkQuotaFeedUrl("http://127.0.0.1:3425/v1/quotas?view=all");
+  assert.equal(localGateway.ok, true);
+
+  const tailnetFeed = checkQuotaFeedUrl("http://100.83.33.80:8790/api/quotas");
+  assert.equal(tailnetFeed.ok, true);
+
+  const httpsFeed = checkQuotaFeedUrl("https://quota.example.com/feed.json");
+  assert.equal(httpsFeed.ok, true);
+
+  assert.equal(checkQuotaFeedUrl("http://public.example.com/quotas").ok, false);
+  assert.equal(checkQuotaFeedUrl("https://user:pass@quota.example.com/feed").ok, false);
 });

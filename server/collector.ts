@@ -2,13 +2,21 @@ import type { PaseoApi } from "@getpaseo/client";
 import os from "node:os";
 import type {
   DisplayOptions,
+  ExtraQuotaStatus,
   OverviewPayload,
   RefreshStrategy,
   SubscriptionCard,
 } from "../shared/types";
 import type { WidgetSettings } from "../shared/settings";
-import { fetchPaseoQuotas, type QuotaFetchResult } from "./quotas";
-import { readJsonFile, writeAtomicJson } from "./state";
+import { checkQuotaFeedUrl } from "./network";
+import {
+  fetchExternalQuotaFeed,
+  fetchPaseoQuotas,
+  fetchZhipuQuota,
+  mergeQuotaCards,
+  type QuotaFetchResult,
+} from "./quotas";
+import { readJsonFile, writeAtomicJson, type StoredSecrets } from "./state";
 import { localDayKey, scanLocalTokens, type TokenAggregationResult } from "./tokens";
 
 export const SNAPSHOT_TTL_MS = 60_000;
@@ -34,11 +42,118 @@ export interface CollectorDeps {
   tokenCacheFile: string;
   getPaseoApi: () => PaseoApi | null;
   getSettings: () => WidgetSettings;
+  getSecrets?: () => StoredSecrets;
   hostLabel?: string;
-  fetchQuotas?: (paseo: PaseoApi | null, nowMs: number) => Promise<QuotaFetchResult>;
+  fetchQuotas?: (
+    paseo: PaseoApi | null,
+    nowMs: number,
+    options?: { forceRefresh?: boolean },
+  ) => Promise<QuotaFetchResult>;
+  fetchExtraFeed?: (url: string, token?: string, nowMs?: number) => Promise<SubscriptionCard[]>;
+  fetchZhipu?: (
+    region: "bigmodel-cn" | "z-ai",
+    apiKey: string,
+    nowMs?: number,
+  ) => Promise<SubscriptionCard | null>;
   scanTokens?: (cacheFile: string, nowMs: number) => Promise<TokenAggregationResult>;
   onUpdated?: (overview: OverviewPayload) => void;
   clock?: () => number;
+}
+
+export function rowOrder(display: DisplayOptions): string[] {
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  const combined = [
+    ...(Array.isArray(display.subscriptionOrder) ? display.subscriptionOrder : []),
+    ...(Array.isArray(display.subscriptions) ? display.subscriptions : []).filter((entry) => entry !== "*"),
+    ...(Array.isArray(display.subscriptionHidden) ? display.subscriptionHidden : []),
+  ];
+  for (const entry of combined) {
+    if (typeof entry !== "string" || !entry || seen.has(entry)) continue;
+    seen.add(entry);
+    ordered.push(entry);
+  }
+  return ordered;
+}
+
+export function orderAllCards(cards: SubscriptionCard[], display: DisplayOptions): SubscriptionCard[] {
+  const order = rowOrder(display);
+  if (order.length === 0) return [...cards];
+
+  const rankOf = (card: SubscriptionCard): number => {
+    const exact = order.indexOf(card.id);
+    if (exact >= 0) return exact;
+    const byFamily = order.indexOf(card.provider);
+    if (byFamily >= 0) return byFamily;
+    return order.length;
+  };
+
+  return cards
+    .map((card, index) => ({ card, index, rank: rankOf(card) }))
+    .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.index - b.index))
+    .map((entry) => entry.card);
+}
+
+export function selectAndOrderCards(
+  cards: SubscriptionCard[],
+  display: DisplayOptions,
+): SubscriptionCard[] {
+  const ordered = orderAllCards(cards, display);
+  const list = display.subscriptions.length ? display.subscriptions : ["*"];
+  const hidden = new Set(display.subscriptionHidden);
+  const followAll = list.includes("*");
+
+  const isShown = (card: SubscriptionCard): boolean => {
+    if (hidden.has(card.id) || hidden.has(card.provider)) return false;
+    if (followAll) return true;
+    return list.includes(card.id) || list.includes(card.provider);
+  };
+
+  const visible = ordered.filter(isShown);
+  if (visible.length > 0) return visible;
+  return ordered.length > 0 ? [ordered[0]] : [];
+}
+
+export function sanitizeForCloud(overview: OverviewPayload): OverviewPayload {
+  const familyCounter = new Map<string, number>();
+  const idMap = new Map<string, string>();
+  const sanitizedCards = overview.subscriptions.map((card) => {
+    const count = (familyCounter.get(card.provider) || 0) + 1;
+    familyCounter.set(card.provider, count);
+    const hasCustomName = Boolean(overview.display.names[card.id]);
+    const label = hasCustomName
+      ? card.label
+      : card.account
+        ? `${card.vendor} #${count}`
+        : card.vendor;
+    const nextId = card.account ? `${card.provider}#${count}` : card.id;
+    idMap.set(card.id, nextId);
+    return {
+      ...card,
+      id: nextId,
+      account: null,
+      label,
+      error: null,
+    };
+  });
+
+  const rawCard = overview.display.widgetCard || "";
+  const remappedWidgetCard = idMap.get(rawCard) ?? (rawCard.split("@")[0] || "");
+
+  return {
+    ...overview,
+    cloudMode: true,
+    hostLabel: "Paseo",
+    display: {
+      ...overview.display,
+      subscriptions: ["*"],
+      subscriptionHidden: [],
+      subscriptionOrder: [],
+      names: {},
+      widgetCard: remappedWidgetCard,
+    },
+    subscriptions: sanitizedCards,
+  };
 }
 
 export function displayFromSettings(settings: WidgetSettings): DisplayOptions {
@@ -52,69 +167,15 @@ export function displayFromSettings(settings: WidgetSettings): DisplayOptions {
   };
 }
 
-export function selectAndOrderCards(
-  cards: SubscriptionCard[],
-  display: DisplayOptions,
-): SubscriptionCard[] {
-  const list = display.subscriptions.length ? display.subscriptions : ["*"];
-  const hidden = new Set(display.subscriptionHidden);
-  const showAll = list.includes("*");
-  const pinned = display.subscriptionOrder.length ? display.subscriptionOrder : list.filter((x) => x !== "*");
-
-  const rankOf = (card: SubscriptionCard): number => {
-    const idx = pinned.findIndex((entry) => entry === card.id || entry === card.provider);
-    if (idx >= 0) return idx;
-    return pinned.length;
-  };
-
-  const wanted = cards.filter((card) => showAll || list.includes(card.id) || list.includes(card.provider));
-  const visible = wanted.filter((card) => !hidden.has(card.id) && !hidden.has(card.provider));
-  const final = visible.length > 0 ? visible : wanted;
-
-  return [...final].sort((a, b) => rankOf(a) - rankOf(b));
-}
-
-export function sanitizeForCloud(overview: OverviewPayload): OverviewPayload {
-  const familyCounter = new Map<string, number>();
-  const sanitizedCards = overview.subscriptions.map((card) => {
-    const count = (familyCounter.get(card.provider) || 0) + 1;
-    familyCounter.set(card.provider, count);
-    const hasCustomName = Boolean(overview.display.names[card.id]);
-    const label = hasCustomName
-      ? card.label
-      : card.account
-        ? `${card.vendor} #${count}`
-        : card.vendor;
-    return {
-      ...card,
-      id: card.account ? `${card.provider}#${count}` : card.id,
-      account: null,
-      label,
-      error: null,
-    };
-  });
-
-  return {
-    ...overview,
-    cloudMode: true,
-    hostLabel: "Paseo",
-    display: {
-      ...overview.display,
-      subscriptions: ["*"],
-      subscriptionHidden: [],
-      subscriptionOrder: [],
-      names: {},
-      widgetCard: overview.display.widgetCard.split("@")[0] || "",
-    },
-    subscriptions: sanitizedCards,
-  };
-}
-
 export class UsageCollector {
   private quotas: QuotaFetchResult | null = null;
   private tokens: TokenAggregationResult | null = null;
   private quotasFailed = false;
   private tokensFailed = false;
+  private extraFeedError = "";
+  private extraFeedCount = 0;
+  private zhipuError = "";
+  private lastAutoRetryAt = 0;
   private pending: Promise<void> | null = null;
   private lastCollectedAt = 0;
   private lastActivityAt = Date.now();
@@ -179,27 +240,132 @@ export class UsageCollector {
     this.timer.unref?.();
   }
 
+  extraQuotaStatus(): ExtraQuotaStatus {
+    const settings = this.deps.getSettings();
+    const secrets = this.deps.getSecrets?.() ?? {};
+    const checkedUrl = checkQuotaFeedUrl(settings.extraQuotaUrl);
+    return {
+      extraFeedConfigured: checkedUrl.ok && !checkedUrl.empty,
+      extraFeedUrl: checkedUrl.ok && !checkedUrl.empty ? checkedUrl.url : settings.extraQuotaUrl.trim(),
+      hasExtraFeedToken: Boolean(secrets.extraQuotaToken?.trim()),
+      extraFeedError: this.extraFeedError,
+      extraFeedCount: this.extraFeedCount,
+      zhipuRegion: settings.zhipuRegion,
+      hasZhipuKey: Boolean(secrets.zhipuApiKey?.trim()),
+      zhipuError: this.zhipuError,
+    };
+  }
+
   async refresh(forceQuotas = false): Promise<void> {
     if (this.pending) {
       return this.pending;
     }
     const run = (async () => {
       const now = this.clock();
-      const quotaFn = this.deps.fetchQuotas ?? ((api, ts) => fetchPaseoQuotas(api, ts));
+      const settings = this.deps.getSettings();
+      const secrets = this.deps.getSecrets?.() ?? {};
+      const previousCards = this.quotas?.cards || [];
+
+      const quotaFn =
+        this.deps.fetchQuotas ??
+        ((api, ts, opts) => fetchPaseoQuotas(api, ts, opts));
       const tokenFn =
         this.deps.scanTokens ??
         ((cacheFile, ts) => scanLocalTokens({ cacheFile, nowMs: ts }));
 
-      const [quotaRes, tokenRes] = await Promise.allSettled([
-        quotaFn(forceQuotas ? this.deps.getPaseoApi() : this.deps.getPaseoApi(), now),
+      const feedCheck = checkQuotaFeedUrl(settings.extraQuotaUrl);
+      const runExtraFeed = async (): Promise<SubscriptionCard[]> => {
+        if (!feedCheck.ok) {
+          this.extraFeedError = feedCheck.error;
+          this.extraFeedCount = 0;
+          return [];
+        }
+        if (feedCheck.empty) {
+          this.extraFeedError = "";
+          this.extraFeedCount = 0;
+          return [];
+        }
+        const fn =
+          this.deps.fetchExtraFeed ??
+          ((u, tok, ts) => fetchExternalQuotaFeed(u, tok, fetch, ts));
+        const cards = await fn(feedCheck.url, secrets.extraQuotaToken, now);
+        this.extraFeedError = "";
+        this.extraFeedCount = cards.length;
+        return cards;
+      };
+
+      const runZhipu = async (): Promise<SubscriptionCard[]> => {
+        if (settings.zhipuRegion === "disabled") {
+          this.zhipuError = "";
+          return [];
+        }
+        const apiKey = secrets.zhipuApiKey?.trim() || "";
+        if (!apiKey) {
+          this.zhipuError = "API Key not set";
+          return [];
+        }
+        const fn =
+          this.deps.fetchZhipu ??
+          ((reg, key, ts) => fetchZhipuQuota(reg, key, fetch, ts));
+        const card = await fn(settings.zhipuRegion, apiKey, now);
+        this.zhipuError = "";
+        return card ? [card] : [];
+      };
+
+      const [quotaRes, tokenRes, extraRes, zhipuRes] = await Promise.allSettled([
+        quotaFn(this.deps.getPaseoApi(), now, { forceRefresh: forceQuotas }),
         tokenFn(this.deps.tokenCacheFile, now),
+        runExtraFeed(),
+        runZhipu(),
       ]);
 
+      const supplementalCards: SubscriptionCard[] = [];
+      if (extraRes.status === "fulfilled") {
+        supplementalCards.push(...extraRes.value);
+      } else {
+        this.extraFeedError =
+          extraRes.reason instanceof Error ? extraRes.reason.message : String(extraRes.reason);
+      }
+      if (zhipuRes.status === "fulfilled") {
+        supplementalCards.push(...zhipuRes.value);
+      } else {
+        this.zhipuError =
+          zhipuRes.reason instanceof Error ? zhipuRes.reason.message : String(zhipuRes.reason);
+      }
+
       if (quotaRes.status === "fulfilled") {
-        this.quotas = quotaRes.value;
+        let paseoResult = quotaRes.value;
+        const hasErrorCard = paseoResult.cards.some(
+          (c) => c.status === "error" || (c.status === "available" && c.windows.length === 0),
+        );
+        if (!forceQuotas && hasErrorCard && now - this.lastAutoRetryAt >= 90_000) {
+          this.lastAutoRetryAt = now;
+          try {
+            const retried = await quotaFn(this.deps.getPaseoApi(), now, { forceRefresh: true });
+            const prevAvail = paseoResult.cards.filter((c) => c.status === "available").length;
+            const nextAvail = retried.cards.filter((c) => c.status === "available").length;
+            if (nextAvail >= prevAvail) {
+              paseoResult = retried;
+            }
+          } catch {
+            // Keep first result if background refresh retry fails
+          }
+        }
+        this.quotas = {
+          observedAt: paseoResult.observedAt,
+          via: paseoResult.via,
+          cards: mergeQuotaCards(paseoResult.cards, supplementalCards, previousCards, now),
+        };
         this.quotasFailed = false;
       } else {
         this.quotasFailed = true;
+        if (supplementalCards.length > 0 || previousCards.length > 0) {
+          this.quotas = {
+            observedAt: this.quotas?.observedAt || new Date(now).toISOString(),
+            via: this.quotas?.via || "sdk",
+            cards: mergeQuotaCards(previousCards, supplementalCards, previousCards, now),
+          };
+        }
       }
 
       if (tokenRes.status === "fulfilled") {

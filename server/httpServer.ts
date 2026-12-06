@@ -432,7 +432,7 @@ export class DirectHttpController {
         {
           ok: true,
           service: SERVICE_NAME,
-          version: "1.0.0",
+          version: "1.1.0",
           port: this.boundPort,
           listenHost: this.boundHost,
           tailscaleConnected: this.deps.getTailnet().connected,
@@ -534,17 +534,41 @@ export class DirectHttpController {
         );
         return writeText(res, guard.status, html, "text/html; charset=utf-8");
       }
+      const serviceUrl = this.status().serviceUrl;
+      const pairCfg = serviceUrl
+        ? Buffer.from(JSON.stringify({ mode: "direct", baseURL: serviceUrl, code }), "utf8").toString("base64url")
+        : "";
+      const setupHref = pairCfg ? `scriptable:///run?scriptName=SetupUsageWidget&amp;pair=${pairCfg}` : "";
+      const isLanPlaintext = this.deps.getSettings().connectionMode === "lan";
+
+      if (isLanPlaintext) {
+        const html = PAIR_PAGE.replace(
+          "<!--CONTENT-->",
+          `<h1>完成局域网配对</h1>
+          <p class="lead">此页面包含一次性 10 分钟配对码。为避免经局域网明文 HTTP 传输可执行脚本，本模式不提供远程 JS 下载，仅写入 Keychain 连接令牌。</p>
+          ${setupHref ? `<a class="button" href="${setupHref}">打开 SetupUsageWidget 完成配对</a>` : ""}
+          <ol>
+            <li>请先从电脑端 <strong>Paseo 插件页面</strong>复制内置的 <strong>UsageWidget.js</strong> 与 <strong>SetupUsageWidget.js</strong> 到 iPhone 的 <strong>Scriptable</strong>。</li>
+            <li>点击上方按钮（或直接运行 <strong>SetupUsageWidget</strong>）兑换一次性配对码并保存只读令牌至 Keychain。</li>
+            <li>回到 iPhone 桌面添加 Scriptable 小组件并选择 <strong>UsageWidget</strong>。</li>
+          </ol>
+          <p class="note">配对完成后可在 Paseo 中随时撤销这台设备。</p>`,
+        );
+        return writeText(res, 200, html, "text/html; charset=utf-8");
+      }
+
       const downloadHref = `/scriptable/UsageWidget.js?code=${encodeURIComponent(code)}`;
       const html = PAIR_PAGE.replace(
         "<!--CONTENT-->",
         `<h1>安装 Paseo 额度小组件</h1>
-        <p class="lead">此页面包含一次性 10 分钟配对码，下载后会自动为你的 iPhone 签发独立只读令牌。</p>
+        <p class="lead">此页面包含一次性 10 分钟配对码，下载或配对后会自动为你的 iPhone 签发独立只读令牌。</p>
         <a class="button" href="${downloadHref}">下载 UsageWidget.js</a>
         <ol>
-          <li>点击上方按钮下载 <strong>UsageWidget.js</strong>。</li>
+          <li>点击上方按钮下载 <strong>UsageWidget.js</strong>（或从电脑端 Paseo 插件页直接复制）。</li>
           <li>在「文件」App 打开它，点左下角分享 → 用 <strong>Scriptable</strong> 打开。</li>
           <li>回到 iPhone 桌面长按空白处，添加 Scriptable 小组件并选择 <strong>UsageWidget</strong>。</li>
         </ol>
+        ${setupHref ? `<p class="note">若已在 Scriptable 复制了内嵌脚本，也可<a href="${setupHref}">点此仅写入 Keychain 令牌</a>。</p>` : ""}
         <p class="note">配对完成后可在 Paseo 中随时撤销这台设备。</p>`,
       );
       return writeText(res, 200, html, "text/html; charset=utf-8");

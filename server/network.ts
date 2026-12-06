@@ -163,3 +163,40 @@ export function checkCloudUrl(value: unknown): { ok: true; url: string } | { ok:
   }
   return { ok: true, url: parsed.toString() };
 }
+
+/**
+ * Validates an optional external quota JSON feed URL (local/private gateway or HTTPS).
+ * Paths and query strings are allowed; embedded credentials and public cleartext HTTP are refused.
+ */
+export function checkQuotaFeedUrl(
+  value: unknown,
+): { ok: true; empty: true; url: "" } | { ok: true; empty: false; url: string } | { ok: false; error: string } {
+  const text = typeof value === "string" ? value.trim() : "";
+  if (!text) return { ok: true, empty: true, url: "" };
+  let parsed: URL;
+  try {
+    parsed = new URL(text);
+  } catch {
+    return { ok: false, error: "Not a valid URL." };
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return { ok: false, error: "Only http and https URLs are supported." };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: "URL must not contain embedded credentials." };
+  }
+  if (parsed.hash) {
+    return { ok: false, error: "URL must not contain fragments." };
+  }
+  const host = plainHost(parsed.hostname);
+  if (!host) {
+    return { ok: false, error: "URL has no hostname." };
+  }
+  if (parsed.protocol === "http:" && !isTrustedAddress(host)) {
+    return {
+      ok: false,
+      error: "Plaintext HTTP on a public host is refused. Use HTTPS or a local/private/Tailscale address.",
+    };
+  }
+  return { ok: true, empty: false, url: parsed.toString() };
+}

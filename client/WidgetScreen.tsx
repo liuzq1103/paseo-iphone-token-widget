@@ -7,12 +7,13 @@ import {
   Icon,
   ProviderIcon,
   ScrollView,
+  TextInput,
   copyText,
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { PanResponder, Pressable, StyleSheet, Text, View } from "react-native";
 import {
   deviceActionRpc,
   getScriptRpc,
@@ -21,8 +22,8 @@ import {
   rotatePairingRpc,
   testConnectionRpc,
 } from "../shared/rpc";
-import { widgetSettings } from "../shared/settings";
-import type { ConnectionMode, QuotaWindow, SubscriptionCard } from "../shared/types";
+import { widgetSettings, type WidgetSettings } from "../shared/settings";
+import type { ConnectionMode, QuotaWindow, RefreshStrategy, SubscriptionCard } from "../shared/types";
 
 interface WidgetScreenProps extends PluginScreenProps {
   onOpenSettings?: () => void;
@@ -34,6 +35,18 @@ const MODE_OPTIONS: ReadonlyArray<{ value: ConnectionMode; label: string; hint: 
   { value: "custom", label: "自定义 HTTPS", hint: "反代 / 域名" },
   { value: "cloud", label: "云端快照", hint: "无需 Tailscale" },
 ];
+
+const REFRESH_OPTIONS: ReadonlyArray<{ value: RefreshStrategy; label: string }> = [
+  { value: "smart", label: "智能更新" },
+  { value: "1m", label: "每 1 分钟" },
+  { value: "2m", label: "每 2 分钟" },
+  { value: "5m", label: "每 5 分钟" },
+];
+
+const ORIGIN_BADGE: Record<string, string> = {
+  "extra-feed": "外部配额源",
+  zhipu: "智谱直连",
+};
 
 function compactNumber(val: number | null | undefined): string {
   if (val == null || !Number.isFinite(val)) return "—";
@@ -60,6 +73,10 @@ function formatClock(iso: string | null | undefined): string {
   return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
 }
 
+function defaultCardLabel(card: SubscriptionCard): string {
+  return card.account ? `${card.vendor} · ${card.account}` : card.vendor;
+}
+
 export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScreenProps) {
   const toast = useToast();
   const queryClient = useQueryClient();
@@ -74,6 +91,62 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
 
   const [manualToken, setManualToken] = useState<string>("");
   const [testBanner, setTestBanner] = useState<{ ok: boolean; text: string } | null>(null);
+  const [saveNote, setSaveNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const [nameDrafts, setNameDrafts] = useState<Record<string, string>>({});
+  const [draggingId, setDraggingId] = useState<string | null>(null);
+  const [dragHoverIndex, setDragHoverIndex] = useState<number | null>(null);
+  const rowHeightsRef = useRef<Record<string, number>>({});
+
+  // Serialized save queue + revision synchronization so rapid desktop toggles never collide
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const revWaitersRef = useRef<Array<() => void>>([]);
+  const settingsRevision = settings.status === "ready" ? settings.revision : "";
+
+  useEffect(() => {
+    const waiters = revWaitersRef.current.splice(0);
+    for (const resolve of waiters) resolve();
+  }, [settingsRevision]);
+
+  const queueSettingsPatch = (
+    updater: (prev: WidgetSettings) => WidgetSettings,
+    successText?: string,
+  ): Promise<boolean> => {
+    const task = async (): Promise<boolean> => {
+      const snap = settingsRef.current;
+      if (snap.status !== "ready") return false;
+      const prevRev = snap.revision;
+      const next = updater(snap.values);
+      const ok = await snap.save(next, prevRev);
+      if (ok) {
+        if (successText) setSaveNote({ ok: true, text: successText });
+        await new Promise<void>((resolve) => {
+          if (settingsRef.current.status === "ready" && settingsRef.current.revision !== prevRev) {
+            resolve();
+            return;
+          }
+          const timer = setTimeout(resolve, 450);
+          revWaitersRef.current.push(() => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+        void queryClient.invalidateQueries({ queryKey: ["widget-status", host.id] });
+      } else if (settingsRef.current.saveError) {
+        setSaveNote({ ok: false, text: settingsRef.current.saveError });
+        toast.error(settingsRef.current.saveError);
+      }
+      return ok;
+    };
+
+    const run = saveQueueRef.current.then(task, task);
+    saveQueueRef.current = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
 
   const statusQuery = useQuery({
     queryKey: ["widget-status", host.id],
@@ -85,7 +158,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
     mutationFn: () => callRefresh({ forceQuotas: true }),
     onSuccess: (next) => {
       queryClient.setQueryData(["widget-status", host.id], next);
-      toast.show("已刷新配额与本地 Token 用量", { variant: "success" });
+      toast.show("已强制刷新 Paseo 订阅配额与本地 Token 用量", { variant: "success" });
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
   });
@@ -152,183 +225,281 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
           flex: 1,
           backgroundColor: theme.colors.surface0,
         },
-      container: {
-        padding: layout.compact ? 14 : 22,
-        gap: 16,
-      },
-      headerRow: {
-        flexDirection: (layout.compact ? "column" : "row") as "column" | "row",
-        justifyContent: "space-between",
-        alignItems: (layout.compact ? "flex-start" : "center") as "flex-start" | "center",
-        gap: 12,
-      },
-      title: {
-        color: theme.colors.foreground,
-        fontSize: layout.compact ? 20 : 22,
-        fontWeight: "600" as const,
-      },
-      subtitle: {
-        color: theme.colors.foregroundMuted,
-        fontSize: 13,
-        marginTop: 2,
-      },
-      actionsRow: {
-        flexDirection: "row" as const,
-        flexWrap: "wrap" as const,
-        gap: 8,
-      },
-      btnPrimary: {
-        backgroundColor: theme.colors.accent,
-        paddingHorizontal: 14,
-        paddingVertical: 8,
-        borderRadius: 8,
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
-        gap: 6,
-      },
-      btnPrimaryText: {
-        color: theme.colors.accentForeground,
-        fontSize: 13,
-        fontWeight: "600" as const,
-      },
-      btnSecondary: {
-        backgroundColor: theme.colors.surface2,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        paddingHorizontal: 12,
-        paddingVertical: 8,
-        borderRadius: 8,
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
-        gap: 6,
-      },
-      btnSecondaryText: {
-        color: theme.colors.foreground,
-        fontSize: 13,
-        fontWeight: "500" as const,
-      },
-      grid: {
-        flexDirection: (layout.compact ? "column" : "row") as "column" | "row",
-        gap: 16,
-        alignItems: "stretch" as const,
-      },
-      column: {
-        flex: 1,
-        gap: 16,
-      },
-      card: {
-        backgroundColor: theme.colors.surface1,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        borderRadius: 12,
-        padding: 16,
-        gap: 12,
-      },
-      cardTitleRow: {
-        flexDirection: "row" as const,
-        justifyContent: "space-between",
-        alignItems: "center" as const,
-        gap: 8,
-      },
-      cardTitle: {
-        color: theme.colors.foreground,
-        fontSize: 15,
-        fontWeight: "600" as const,
-      },
-      muted: {
-        color: theme.colors.foregroundMuted,
-        fontSize: 12,
-      },
-      bodyText: {
-        color: theme.colors.foreground,
-        fontSize: 13,
-        lineHeight: 19,
-      },
-      modeGrid: {
-        flexDirection: "row" as const,
-        flexWrap: "wrap" as const,
-        gap: 8,
-      },
-      modeChip: {
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        backgroundColor: theme.colors.surface2,
-        borderRadius: 8,
-        paddingHorizontal: 10,
-        paddingVertical: 7,
-      },
-      modeChipActive: {
-        backgroundColor: theme.colors.accent,
-        borderColor: theme.colors.accent,
-      },
-      qrBox: {
-        backgroundColor: "#ffffff",
-        padding: 12,
-        borderRadius: 12,
-        alignSelf: "center" as const,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-      },
-      bannerOk: {
-        backgroundColor: theme.colors.surface2,
-        borderWidth: 1,
-        borderColor: theme.colors.statusSuccess,
-        borderRadius: 8,
-        padding: 10,
-      },
-      bannerWarn: {
-        backgroundColor: theme.colors.surface2,
-        borderWidth: 1,
-        borderColor: theme.colors.statusWarning,
-        borderRadius: 8,
-        padding: 10,
-      },
-      bannerErr: {
-        backgroundColor: theme.colors.surface2,
-        borderWidth: 1,
-        borderColor: theme.colors.statusDanger,
-        borderRadius: 8,
-        padding: 10,
-      },
-      metricRow: {
-        flexDirection: "row" as const,
-        justifyContent: "space-between",
-        gap: 12,
-      },
-      metricBox: {
-        flex: 1,
-        backgroundColor: theme.colors.surface2,
-        borderRadius: 8,
-        padding: 10,
-        gap: 4,
-      },
-      metricValue: {
-        color: theme.colors.foreground,
-        fontSize: 18,
-        fontWeight: "600" as const,
-      },
-      subCard: {
-        backgroundColor: theme.colors.surface2,
-        borderRadius: 8,
-        padding: 12,
-        gap: 6,
-      },
-      barTrack: {
-        height: 5,
-        backgroundColor: theme.colors.border,
-        borderRadius: 3,
-        overflow: "hidden" as const,
-      },
-      deviceRow: {
-        flexDirection: "row" as const,
-        justifyContent: "space-between",
-        alignItems: "center" as const,
-        paddingVertical: 8,
-        borderTopWidth: 1,
-        borderTopColor: theme.colors.border,
-        gap: 8,
-      },
-    }),
+        container: {
+          padding: layout.compact ? 14 : 22,
+          gap: 16,
+        },
+        headerRow: {
+          flexDirection: (layout.compact ? "column" : "row") as "column" | "row",
+          justifyContent: "space-between",
+          alignItems: (layout.compact ? "flex-start" : "center") as "flex-start" | "center",
+          gap: 12,
+        },
+        title: {
+          color: theme.colors.foreground,
+          fontSize: layout.compact ? 20 : 22,
+          fontWeight: "600",
+        },
+        subtitle: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 13,
+          marginTop: 2,
+        },
+        actionsRow: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          gap: 8,
+        },
+        btnPrimary: {
+          backgroundColor: theme.colors.accent,
+          paddingHorizontal: 14,
+          paddingVertical: 8,
+          borderRadius: 8,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+        },
+        btnPrimaryText: {
+          color: theme.colors.accentForeground,
+          fontSize: 13,
+          fontWeight: "600",
+        },
+        btnSecondary: {
+          backgroundColor: theme.colors.surface2,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          paddingHorizontal: 12,
+          paddingVertical: 8,
+          borderRadius: 8,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+        },
+        btnSecondaryText: {
+          color: theme.colors.foreground,
+          fontSize: 13,
+          fontWeight: "500",
+        },
+        btnMini: {
+          backgroundColor: theme.colors.surface1,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          paddingHorizontal: 8,
+          paddingVertical: 5,
+          borderRadius: 6,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+        },
+        grid: {
+          flexDirection: (layout.compact ? "column" : "row") as "column" | "row",
+          gap: 16,
+          alignItems: "stretch",
+        },
+        column: {
+          flex: 1,
+          gap: 16,
+        },
+        card: {
+          backgroundColor: theme.colors.surface1,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          borderRadius: 12,
+          padding: 16,
+          gap: 12,
+        },
+        cardTitleRow: {
+          flexDirection: "row",
+          justifyContent: "space-between",
+          alignItems: "center",
+          gap: 8,
+          flexWrap: "wrap",
+        },
+        cardTitle: {
+          color: theme.colors.foreground,
+          fontSize: 15,
+          fontWeight: "600",
+        },
+        muted: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 12,
+        },
+        bodyText: {
+          color: theme.colors.foreground,
+          fontSize: 13,
+          lineHeight: 19,
+        },
+        modeGrid: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          gap: 8,
+        },
+        modeChip: {
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface2,
+          borderRadius: 8,
+          paddingHorizontal: 10,
+          paddingVertical: 7,
+        },
+        modeChipActive: {
+          backgroundColor: theme.colors.accent,
+          borderColor: theme.colors.accent,
+        },
+        pill: {
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface2,
+          borderRadius: 8,
+          paddingHorizontal: 10,
+          paddingVertical: 6,
+        },
+        pillActive: {
+          backgroundColor: theme.colors.accent,
+          borderColor: theme.colors.accent,
+        },
+        qrBox: {
+          backgroundColor: "#ffffff",
+          padding: 12,
+          borderRadius: 12,
+          alignSelf: "center",
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+        },
+        bannerOk: {
+          backgroundColor: theme.colors.surface2,
+          borderWidth: 1,
+          borderColor: theme.colors.statusSuccess,
+          borderRadius: 8,
+          padding: 10,
+        },
+        bannerWarn: {
+          backgroundColor: theme.colors.surface2,
+          borderWidth: 1,
+          borderColor: theme.colors.statusWarning,
+          borderRadius: 8,
+          padding: 10,
+        },
+        bannerErr: {
+          backgroundColor: theme.colors.surface2,
+          borderWidth: 1,
+          borderColor: theme.colors.statusDanger,
+          borderRadius: 8,
+          padding: 10,
+        },
+        metricRow: {
+          flexDirection: "row",
+          justifyContent: "space-between",
+          gap: 12,
+        },
+        metricBox: {
+          flex: 1,
+          backgroundColor: theme.colors.surface2,
+          borderRadius: 8,
+          padding: 10,
+          gap: 4,
+        },
+        metricValue: {
+          color: theme.colors.foreground,
+          fontSize: 18,
+          fontWeight: "600",
+        },
+        controlBlock: {
+          backgroundColor: theme.colors.surface2,
+          borderRadius: 8,
+          padding: 10,
+          gap: 8,
+        },
+        subCard: {
+          backgroundColor: theme.colors.surface2,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          borderRadius: 10,
+          padding: 12,
+          gap: 8,
+        },
+        subCardDragging: {
+          borderColor: theme.colors.accent,
+        },
+        subCardDropTarget: {
+          borderColor: theme.colors.statusWarning,
+        },
+        subHeader: {
+          flexDirection: "row",
+          justifyContent: "space-between",
+          alignItems: "center",
+          gap: 8,
+          flexWrap: "wrap",
+        },
+        subLeftControls: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          flex: 1,
+          minWidth: 180,
+        },
+        checkboxBox: {
+          width: 20,
+          height: 20,
+          borderRadius: 5,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface1,
+          alignItems: "center",
+          justifyContent: "center",
+        },
+        checkboxBoxChecked: {
+          backgroundColor: theme.colors.accent,
+          borderColor: theme.colors.accent,
+        },
+        gripHandle: {
+          paddingHorizontal: 4,
+          paddingVertical: 4,
+          borderRadius: 6,
+          backgroundColor: theme.colors.surface1,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+        },
+        badgeTag: {
+          backgroundColor: theme.colors.surface1,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          borderRadius: 5,
+          paddingHorizontal: 6,
+          paddingVertical: 2,
+        },
+        renameRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+        },
+        renameInput: {
+          flex: 1,
+          backgroundColor: theme.colors.surface1,
+          color: theme.colors.foreground,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          borderRadius: 6,
+          paddingHorizontal: 10,
+          paddingVertical: 5,
+          fontSize: 12,
+        },
+        barTrack: {
+          height: 5,
+          backgroundColor: theme.colors.border,
+          borderRadius: 3,
+          overflow: "hidden",
+        },
+        deviceRow: {
+          flexDirection: "row",
+          justifyContent: "space-between",
+          alignItems: "center",
+          paddingVertical: 8,
+          borderTopWidth: 1,
+          borderTopColor: theme.colors.border,
+          gap: 8,
+        },
+      }),
     [theme, layout.compact],
   );
 
@@ -337,51 +508,204 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
     settings.status === "ready" ? settings.values.connectionMode : "tailscale";
   const widgetMode =
     settings.status === "ready" ? settings.values.widgetMode : data?.overview.display.widgetMode || "remaining";
+  const widgetCard =
+    settings.status === "ready" ? settings.values.widgetCard : data?.overview.display.widgetCard || "";
+  const refreshStrategy: RefreshStrategy =
+    settings.status === "ready" ? settings.values.refreshStrategy : "smart";
+  const subscriptionsChoice =
+    settings.status === "ready"
+      ? settings.values.subscriptions
+      : data?.overview.display.subscriptions || ["*"];
+  const followAll = subscriptionsChoice.includes("*");
   const hiddenIds = new Set(
     settings.status === "ready" ? settings.values.subscriptionHidden : data?.overview.display.subscriptionHidden || [],
   );
+  const customNames =
+    settings.status === "ready" ? settings.values.names : data?.overview.display.names || {};
+  const allCards = data?.allSubscriptions || [];
+  const shownIdSet = new Set(data?.shownIds || []);
+
+  const isCardShown = (card: SubscriptionCard): boolean => {
+    if (shownIdSet.size > 0) return shownIdSet.has(card.id);
+    if (hiddenIds.has(card.id) || hiddenIds.has(card.provider)) return false;
+    return followAll || subscriptionsChoice.includes(card.id) || subscriptionsChoice.includes(card.provider);
+  };
+
+  const visibleCards = allCards.filter((card) => isCardShown(card));
+  const pickedMissing =
+    Boolean(widgetCard) &&
+    visibleCards.length > 0 &&
+    !visibleCards.some(
+      (c) =>
+        c.id === widgetCard ||
+        c.provider === widgetCard ||
+        (c.account || "").toLowerCase() === widgetCard.toLowerCase(),
+    );
 
   async function switchMode(nextMode: ConnectionMode) {
-    if (settings.status !== "ready") return;
     setTestBanner(null);
-    const ok = await settings.save(
-      {
-        ...settings.values,
-        connectionMode: nextMode,
-        cloudEnabled: nextMode === "cloud" ? true : settings.values.cloudEnabled,
-      },
-      settings.revision,
-    );
-    if (ok) {
-      await queryClient.invalidateQueries({ queryKey: ["widget-status", host.id] });
-    } else if (settings.saveError) {
-      toast.error(settings.saveError);
-    }
+    await queueSettingsPatch((prev) => ({
+      ...prev,
+      connectionMode: nextMode,
+      cloudEnabled: nextMode === "cloud" ? true : prev.cloudEnabled,
+    }));
   }
 
-  async function toggleWidgetDirection() {
-    if (settings.status !== "ready") return;
-    const next = settings.values.widgetMode === "used" ? "remaining" : "used";
-    const ok = await settings.save({ ...settings.values, widgetMode: next }, settings.revision);
-    if (ok) void queryClient.invalidateQueries({ queryKey: ["widget-status", host.id] });
+  async function changeRefreshStrategy(strategy: RefreshStrategy) {
+    await queueSettingsPatch(
+      (prev) => ({ ...prev, refreshStrategy: strategy }),
+      `更新节奏已切换为「${REFRESH_OPTIONS.find((o) => o.value === strategy)?.label || strategy}」，下次生效`,
+    );
+  }
+
+  async function changeWidgetDirection(nextMode: "remaining" | "used") {
+    await queueSettingsPatch(
+      (prev) => ({ ...prev, widgetMode: nextMode }),
+      `已切换为显示「${nextMode === "used" ? "已用 %" : "剩余 %"}」，三种尺寸组件同步生效`,
+    );
+  }
+
+  async function selectSmallWidgetCard(cardId: string) {
+    await queueSettingsPatch(
+      (prev) => ({ ...prev, widgetCard: cardId }),
+      cardId ? `小号组件已指定显示：${cardId}` : "小号组件已恢复为「自动（跟着第一个有数的）」",
+    );
+  }
+
+  async function toggleFollowAll() {
+    const ids = allCards.map((c) => c.id);
+    await queueSettingsPatch((prev) => {
+      const currentlyFollowing = prev.subscriptions.includes("*");
+      if (currentlyFollowing) {
+        const picked = ids.filter(
+          (id) => !prev.subscriptionHidden.includes(id),
+        );
+        return {
+          ...prev,
+          subscriptions: picked.length > 0 ? picked : ids.slice(0, 1),
+        };
+      }
+      return {
+        ...prev,
+        subscriptions: ["*"],
+      };
+    }, followAll ? "已切换为仅显示勾选的订阅（不再自动跟随新增）" : "已切换为跟随 Paseo 全部订阅");
   }
 
   async function toggleCardVisibility(card: SubscriptionCard) {
-    if (settings.status !== "ready") return;
-    const current = new Set(settings.values.subscriptionHidden);
-    if (current.has(card.id)) current.delete(card.id);
-    else current.add(card.id);
-    const allCount = data?.allSubscriptions.length || 0;
-    if (allCount > 0 && current.size >= allCount) {
-      toast.error("至少保留一张订阅卡片显示");
+    const shownNow = isCardShown(card);
+    if (shownNow && visibleCards.length <= 1 && allCards.length > 0) {
+      toast.error("至少保留一张订阅卡片显示，小组件才不会空白");
       return;
     }
-    const ok = await settings.save(
-      { ...settings.values, subscriptionHidden: [...current] },
-      settings.revision,
-    );
-    if (ok) void queryClient.invalidateQueries({ queryKey: ["widget-status", host.id] });
+
+    await queueSettingsPatch((prev) => {
+      const hiddenSet = new Set(prev.subscriptionHidden);
+      const isFollow = prev.subscriptions.includes("*");
+      let nextSubs = [...prev.subscriptions];
+
+      if (shownNow) {
+        hiddenSet.add(card.id);
+        if (!isFollow) {
+          nextSubs = nextSubs.filter((entry) => entry !== card.id && entry !== card.provider);
+        }
+      } else {
+        hiddenSet.delete(card.id);
+        if (hiddenSet.has(card.provider)) {
+          hiddenSet.delete(card.provider);
+          for (const other of allCards) {
+            if (other.provider === card.provider && other.id !== card.id) {
+              hiddenSet.add(other.id);
+            }
+          }
+        }
+        if (!isFollow && !nextSubs.includes(card.id)) {
+          nextSubs.push(card.id);
+        }
+      }
+
+      const nextOrder = allCards.map((c) => c.id);
+      return {
+        ...prev,
+        subscriptionHidden: [...hiddenSet],
+        subscriptionOrder: prev.subscriptionOrder.length ? prev.subscriptionOrder : nextOrder,
+        subscriptions: isFollow ? ["*"] : nextSubs,
+      };
+    }, "已更新订阅显示设置，iPhone 下次刷新生效");
   }
+
+  async function reorderCards(fromIndex: number, toIndex: number) {
+    if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0) return;
+    if (fromIndex >= allCards.length || toIndex >= allCards.length) return;
+
+    const reordered = [...allCards];
+    const [moved] = reordered.splice(fromIndex, 1);
+    reordered.splice(toIndex, 0, moved);
+    const nextOrder = reordered.map((c) => c.id);
+
+    await queueSettingsPatch((prev) => {
+      const isFollow = prev.subscriptions.includes("*");
+      const hiddenSet = new Set(prev.subscriptionHidden);
+      const shownOrdered = nextOrder.filter((id) => {
+        const card = reordered.find((c) => c.id === id);
+        if (!card) return false;
+        if (hiddenSet.has(id) || hiddenSet.has(card.provider)) return false;
+        return isFollow || prev.subscriptions.includes(id) || prev.subscriptions.includes(card.provider);
+      });
+      return {
+        ...prev,
+        subscriptionOrder: nextOrder,
+        subscriptions: isFollow ? ["*"] : shownOrdered.length ? shownOrdered : nextOrder.slice(0, 1),
+      };
+    }, "已更新排列顺序，iPhone 与网页端将同步按新顺序显示");
+  }
+
+  async function saveCustomCardName(card: SubscriptionCard, rawValue: string) {
+    const trimmed = rawValue.trim();
+    if (trimmed.includes("·")) {
+      toast.error("自定义名称不能包含分隔符 ·");
+      return;
+    }
+    const existing = (customNames[card.id] || "").trim();
+    if (trimmed === existing) return;
+
+    await queueSettingsPatch((prev) => {
+      const nextNames = { ...prev.names };
+      if (trimmed) nextNames[card.id] = trimmed.slice(0, 32);
+      else delete nextNames[card.id];
+      return { ...prev, names: nextNames };
+    }, trimmed ? `已将显示名称修改为「${trimmed.slice(0, 32)}」` : "已恢复默认显示名称");
+  }
+
+  const createDragResponder = (card: SubscriptionCard, index: number) =>
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => allCards.length > 1,
+      onMoveShouldSetPanResponder: (_, gs) => allCards.length > 1 && Math.abs(gs.dy) > 4,
+      onPanResponderGrant: () => {
+        setDraggingId(card.id);
+        setDragHoverIndex(index);
+      },
+      onPanResponderMove: (_, gs) => {
+        const h = rowHeightsRef.current[card.id] || 110;
+        const deltaSteps = Math.round(gs.dy / h);
+        const target = Math.max(0, Math.min(allCards.length - 1, index + deltaSteps));
+        setDragHoverIndex(target);
+      },
+      onPanResponderRelease: (_, gs) => {
+        const h = rowHeightsRef.current[card.id] || 110;
+        const deltaSteps = Math.round(gs.dy / h);
+        const target = Math.max(0, Math.min(allCards.length - 1, index + deltaSteps));
+        setDraggingId(null);
+        setDragHoverIndex(null);
+        if (target !== index) {
+          void reorderCards(index, target);
+        }
+      },
+      onPanResponderTerminate: () => {
+        setDraggingId(null);
+        setDragHoverIndex(null);
+      },
+    });
 
   const renderProgressFill = (win: QuotaWindow | undefined) => {
     const pct = win ? (widgetMode === "used" ? win.usedPercent : win.remainingPercent) : null;
@@ -406,7 +730,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
         <View>
           <Text style={styles.title}>iPhone 额度小组件</Text>
           <Text style={styles.subtitle}>
-            宿主 {host.label} · 扫码配对 Scriptable，实时查看 Paseo 配额与本地 Token 用量
+            宿主 {host.label} · 桌面端控制 iPhone 显示卡片、排序与别名，实时查看 Paseo 配额与本地 Token
           </Text>
         </View>
         <View style={styles.actionsRow}>
@@ -417,7 +741,7 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
           >
             <Icon name="RefreshCw" size={14} color={theme.colors.foreground} />
             <Text style={styles.btnSecondaryText}>
-              {refreshMutation.isPending ? "刷新中..." : "刷新数据"}
+              {refreshMutation.isPending ? "强制刷新中..." : "刷新数据"}
             </Text>
           </Pressable>
           {onOpenSettings && (
@@ -608,10 +932,10 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
               </Text>
             ) : (
               <Text style={styles.bodyText}>
-                1. 确保 iPhone 已安装 Scriptable（Tailscale 模式需登录同一 Tailnet）。{"\n"}
-                2. 用 iPhone 相机扫描上方二维码，在 Safari 点「下载 UsageWidget.js」。{"\n"}
-                3. 在「文件」App 打开后选择 共享 → 用 Scriptable 打开（或复制下方脚本直接粘贴）。{"\n"}
-                4. 长按桌面添加 Scriptable 小组件，选择 UsageWidget（小号可填参数如 codex|used）。
+                1. 确保 iPhone 已安装 Scriptable，建议直接从下方「复制 UsageWidget.js」粘贴至 Scriptable（不经明文局域网下载脚本）。{"\n"}
+                2. Tailscale / HTTPS 模式下也可用 iPhone 相机扫码下载；局域网模式扫码则通过 SetupUsageWidget 仅兑换并写入 Keychain 只读令牌。{"\n"}
+                3. 在 Scriptable 中运行一次完成配对（将只读 Bearer 令牌写入 iOS Keychain）。{"\n"}
+                4. 长按桌面添加 Scriptable 小组件，选择 UsageWidget（无需手动填参数，直接跟随右侧桌面配置）。
               </Text>
             )}
             <View style={styles.actionsRow}>
@@ -633,108 +957,6 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
               </Pressable>
             </View>
           </View>
-        </View>
-
-        {/* Right column: Quota & Token preview + Devices / Cloud status */}
-        <View style={styles.column}>
-          <View style={styles.card}>
-            <View style={styles.cardTitleRow}>
-              <Text style={styles.cardTitle}>3. 配额与本地 Token 预览</Text>
-              <Pressable
-                accessibilityRole="button"
-                style={styles.btnSecondary}
-                onPress={() => void toggleWidgetDirection()}
-              >
-                <Text style={styles.btnSecondaryText}>
-                  当前显示：{widgetMode === "used" ? "已用 %" : "剩余 %"}
-                </Text>
-              </Pressable>
-            </View>
-
-            <View style={styles.metricRow}>
-              <View style={styles.metricBox}>
-                <Text style={styles.muted}>今日真实 Token</Text>
-                <Text style={styles.metricValue}>
-                  {compactNumber(data?.overview.usage.today?.totalTokens)}
-                </Text>
-                <Text style={styles.muted}>
-                  {data?.overview.usage.today
-                    ? `${data.overview.usage.today.requests} 次 · 命中 ${
-                        data.overview.usage.today.cacheHitPercent != null
-                          ? `${data.overview.usage.today.cacheHitPercent}%`
-                          : "—"
-                      }`
-                    : "暂无今日会话"}
-                </Text>
-              </View>
-              <View style={styles.metricBox}>
-                <Text style={styles.muted}>近 7 日 Token</Text>
-                <Text style={styles.metricValue}>
-                  {compactNumber(data?.overview.usage.week?.totalTokens)}
-                </Text>
-                <Text style={styles.muted}>
-                  更新于 {formatClock(data?.overview.sources.quotas.observedAt)}
-                </Text>
-              </View>
-            </View>
-
-            {data?.allSubscriptions.length ? (
-              data.allSubscriptions.map((card) => {
-                const primary = card.windows[0];
-                const secondary = card.windows[1];
-                const hidden = hiddenIds.has(card.id);
-                const pct = primary
-                  ? widgetMode === "used"
-                    ? primary.usedPercent
-                    : primary.remainingPercent
-                  : null;
-                return (
-                  <View key={card.id} style={[styles.subCard, hidden && { opacity: 0.5 }]}>
-                    <View style={styles.cardTitleRow}>
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                        <ProviderIcon provider={card.provider} size={16} color={theme.colors.foreground} />
-                        <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>
-                          {card.label}
-                        </Text>
-                        {card.plan ? <Text style={styles.muted}>{card.plan}</Text> : null}
-                      </View>
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-                        <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "700" }}>
-                          {pct == null ? "—" : `${widgetMode === "used" ? "用" : "剩"} ${Math.round(pct)}%`}
-                        </Text>
-                        <Pressable
-                          accessibilityRole="button"
-                          onPress={() => void toggleCardVisibility(card)}
-                        >
-                          <Text style={{ color: theme.colors.accent, fontSize: 12 }}>
-                            {hidden ? "已隐藏" : "显示中"}
-                          </Text>
-                        </Pressable>
-                      </View>
-                    </View>
-                    {renderProgressFill(primary)}
-                    <View style={styles.cardTitleRow}>
-                      <Text style={styles.muted}>
-                        {primary ? `${primary.label} · ${formatReset(primary)}` : card.error || "无窗口数据"}
-                      </Text>
-                      <Text style={styles.muted}>
-                        {secondary
-                          ? `${secondary.label} ${
-                              widgetMode === "used"
-                                ? Math.round(secondary.usedPercent ?? 0)
-                                : Math.round(secondary.remainingPercent ?? 0)
-                            }%`
-                          : ""}
-                        {card.usage?.today ? ` · 今日 ${compactNumber(card.usage.today.totalTokens)}` : ""}
-                      </Text>
-                    </View>
-                  </View>
-                );
-              })
-            ) : (
-              <Text style={styles.muted}>暂未检测到 Paseo 订阅配额。</Text>
-            )}
-          </View>
 
           <View style={styles.card}>
             <View style={styles.cardTitleRow}>
@@ -755,10 +977,10 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
             {activeMode === "cloud" ? (
               <View style={{ gap: 6 }}>
                 <Text style={styles.bodyText}>
-                  推送通道：{data?.cloud.provider === "github-gist" ? "GitHub Private Gist" : "自定义 HTTPS Webhook"}
+                  推送通道：{data?.cloud.provider === "github-gist" ? "GitHub Secret Gist（未列出，凭链接可读）" : "自定义 HTTPS Webhook"}
                 </Text>
                 <Text style={styles.muted}>
-                  定时推送：{data?.cloud.enabled ? `已开启（每 ${data.cloud.pushIntervalSec} 秒）` : "未开启"}
+                  定时推送：{data?.cloud.enabled ? `已开启（每 ${data?.cloud.pushIntervalSec} 秒）` : "未开启"}
                 </Text>
                 <Text style={styles.muted}>
                   最近推送：{data?.cloud.lastPushAt ? formatClock(data.cloud.lastPushAt) : "尚未推送"}
@@ -839,6 +1061,397 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                   <Text style={styles.muted}>尚未配对任何 iPhone。扫码后设备会出现在这里。</Text>
                 )}
               </View>
+            )}
+          </View>
+        </View>
+
+        {/* Right column: Desktop remote controls for iPhone widget & subscriptions */}
+        <View style={styles.column}>
+          <View style={styles.card}>
+            <View style={styles.cardTitleRow}>
+              <Text style={styles.cardTitle}>3. 桌面端远程控制与实时配额</Text>
+              <Pressable
+                accessibilityRole="button"
+                style={styles.btnSecondary}
+                onPress={() => refreshMutation.mutate()}
+              >
+                <Icon name="RefreshCw" size={13} color={theme.colors.foreground} />
+                <Text style={styles.btnSecondaryText}>
+                  {refreshMutation.isPending ? "刷新中..." : "刷新订阅"}
+                </Text>
+              </Pressable>
+            </View>
+
+            <View style={styles.metricRow}>
+              <View style={styles.metricBox}>
+                <Text style={styles.muted}>今日真实 Token</Text>
+                <Text style={styles.metricValue}>
+                  {compactNumber(data?.overview.usage.today?.totalTokens)}
+                </Text>
+                <Text style={styles.muted}>
+                  {data?.overview.usage.today
+                    ? `${data.overview.usage.today.requests} 次 · 命中 ${
+                        data.overview.usage.today.cacheHitPercent != null
+                          ? `${data.overview.usage.today.cacheHitPercent}%`
+                          : "—"
+                      }`
+                    : "暂无今日会话"}
+                </Text>
+              </View>
+              <View style={styles.metricBox}>
+                <Text style={styles.muted}>近 7 日 Token</Text>
+                <Text style={styles.metricValue}>
+                  {compactNumber(data?.overview.usage.week?.totalTokens)}
+                </Text>
+                <Text style={styles.muted}>
+                  配额读取于 {formatClock(data?.overview.sources.quotas.observedAt)}
+                </Text>
+              </View>
+            </View>
+
+            {/* Refresh frequency */}
+            <View style={styles.controlBlock}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
+                数据刷新频率
+              </Text>
+              <View style={styles.actionsRow}>
+                {REFRESH_OPTIONS.map((opt) => {
+                  const active = refreshStrategy === opt.value;
+                  return (
+                    <Pressable
+                      key={opt.value}
+                      accessibilityRole="button"
+                      style={[styles.pill, active && styles.pillActive]}
+                      onPress={() => void changeRefreshStrategy(opt.value)}
+                    >
+                      <Text
+                        style={{
+                          color: active ? theme.colors.accentForeground : theme.colors.foreground,
+                          fontSize: 12,
+                          fontWeight: active ? "600" : "500",
+                        }}
+                      >
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              <Text style={styles.muted}>
+                {refreshStrategy === "smart"
+                  ? "智能更新：活跃期间每分钟抓取一次，长期无访问自动降频；手机来拉取时若已过期会自动先刷新一次。"
+                  : `固定频率：按「${REFRESH_OPTIONS.find((o) => o.value === refreshStrategy)?.label}」在后台采集配额并同步云端快照。`}
+              </Text>
+            </View>
+
+            {/* Small / Medium / Large global widget controls */}
+            <View style={styles.controlBlock}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
+                小组件数字方向（小 / 中 / 大号同步）
+              </Text>
+              <View style={styles.actionsRow}>
+                {(
+                  [
+                    { value: "remaining", label: "剩余：还有多少 %" },
+                    { value: "used", label: "已用：用了多少 %" },
+                  ] as const
+                ).map((dir) => {
+                  const active = widgetMode === dir.value;
+                  return (
+                    <Pressable
+                      key={dir.value}
+                      accessibilityRole="button"
+                      style={[styles.pill, active && styles.pillActive]}
+                      onPress={() => void changeWidgetDirection(dir.value)}
+                    >
+                      <Text
+                        style={{
+                          color: active ? theme.colors.accentForeground : theme.colors.foreground,
+                          fontSize: 12,
+                          fontWeight: active ? "600" : "500",
+                        }}
+                      >
+                        {dir.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600", marginTop: 4 }}>
+                小号组件显示哪一张（桌面点选即生效）
+              </Text>
+              <View style={styles.actionsRow}>
+                <Pressable
+                  accessibilityRole="button"
+                  style={[styles.pill, !widgetCard && styles.pillActive]}
+                  onPress={() => void selectSmallWidgetCard("")}
+                >
+                  <Text
+                    style={{
+                      color: !widgetCard ? theme.colors.accentForeground : theme.colors.foreground,
+                      fontSize: 12,
+                      fontWeight: !widgetCard ? "600" : "500",
+                    }}
+                  >
+                    跟着第一个有数的
+                  </Text>
+                </Pressable>
+                {visibleCards.map((card) => {
+                  const active = widgetCard === card.id;
+                  return (
+                    <Pressable
+                      key={card.id}
+                      accessibilityRole="button"
+                      style={[styles.pill, active && styles.pillActive]}
+                      onPress={() => void selectSmallWidgetCard(card.id)}
+                    >
+                      <Text
+                        style={{
+                          color: active ? theme.colors.accentForeground : theme.colors.foreground,
+                          fontSize: 12,
+                          fontWeight: active ? "600" : "500",
+                        }}
+                      >
+                        {card.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              {pickedMissing && (
+                <Text style={{ color: theme.colors.statusWarning, fontSize: 11 }}>
+                  当前指定的「{widgetCard}」未在显示列表中，小号组件将自动回退到第一张有数的卡片。
+                </Text>
+              )}
+              <Text style={styles.muted}>
+                说明：中/大号组件显示下方勾选的前 6 张卡片，手机小组件 Parameter 留空即可完全由电脑端控制；也可按「codex|used」「page=2」做单组件临时覆盖。
+              </Text>
+            </View>
+
+            {/* Supplemental sources notice if configured or failing */}
+            {(data?.extraQuota.extraFeedError || data?.extraQuota.zhipuError) && (
+              <View style={styles.bannerWarn}>
+                <Text style={{ color: theme.colors.statusWarning, fontSize: 12 }}>
+                  补充配额源提示：
+                  {data.extraQuota.extraFeedError ? ` 外部源 (${data.extraQuota.extraFeedError})` : ""}
+                  {data.extraQuota.zhipuError ? ` 智谱 (${data.extraQuota.zhipuError})` : ""}
+                </Text>
+              </View>
+            )}
+
+            {/* Medium / Large Subscriptions selection, drag order & rename */}
+            <View style={styles.cardTitleRow}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>
+                显示哪些订阅（中/大号卡片 · 拖拽排序 · 改名）
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                style={[styles.pill, followAll && styles.pillActive]}
+                onPress={() => void toggleFollowAll()}
+              >
+                <Text
+                  style={{
+                    color: followAll ? theme.colors.accentForeground : theme.colors.foreground,
+                    fontSize: 11,
+                    fontWeight: "600",
+                  }}
+                >
+                  {followAll ? "✓ 全部订阅（跟随 Paseo 自动增删）" : "仅显示已勾选订阅"}
+                </Text>
+              </Pressable>
+            </View>
+
+            <Text style={styles.muted}>
+              勾选决定手机端是否显示，拖动左侧把手「⋮⋮」或点 ↑ ↓ 按钮调整卡片顺序（同时决定中/大号及网页端顺序）；在下方输入框可自定义手机上显示的卡片名。
+            </Text>
+
+            {saveNote && (
+              <View style={saveNote.ok ? styles.bannerOk : styles.bannerErr}>
+                <Text
+                  style={{
+                    color: saveNote.ok ? theme.colors.statusSuccess : theme.colors.statusDanger,
+                    fontSize: 12,
+                  }}
+                >
+                  {saveNote.text}
+                </Text>
+              </View>
+            )}
+
+            {allCards.length ? (
+              allCards.map((card, idx) => {
+                const primary = card.windows[0];
+                const secondary = card.windows[1];
+                const shown = isCardShown(card);
+                const pct = primary
+                  ? widgetMode === "used"
+                    ? primary.usedPercent
+                    : primary.remainingPercent
+                  : null;
+                const savedCustom = customNames[card.id] || "";
+                const draftValue =
+                  card.id in nameDrafts ? nameDrafts[card.id] : savedCustom;
+                const dirtyName = draftValue.trim() !== savedCustom.trim();
+                const dragResponder = createDragResponder(card, idx);
+                const isDragging = draggingId === card.id;
+                const isDropTarget = dragHoverIndex === idx && draggingId !== null && !isDragging;
+                const originTag = card.origin ? ORIGIN_BADGE[card.origin] : undefined;
+                const fallbackName = defaultCardLabel(card);
+
+                return (
+                  <View
+                    key={card.id}
+                    onLayout={(e) => {
+                      const h = e.nativeEvent.layout.height;
+                      if (h > 40) rowHeightsRef.current[card.id] = h + 10;
+                    }}
+                    style={[
+                      styles.subCard,
+                      !shown && { opacity: 0.52 },
+                      isDragging && styles.subCardDragging,
+                      isDropTarget && styles.subCardDropTarget,
+                    ]}
+                  >
+                    <View style={styles.subHeader}>
+                      <View style={styles.subLeftControls}>
+                        <View
+                          {...dragResponder.panHandlers}
+                          style={styles.gripHandle}
+                        >
+                          <Icon name="GripVertical" size={14} color={theme.colors.foregroundMuted} />
+                        </View>
+
+                        <Pressable
+                          accessibilityRole="checkbox"
+                          accessibilityState={{ checked: shown }}
+                          style={[styles.checkboxBox, shown && styles.checkboxBoxChecked]}
+                          onPress={() => void toggleCardVisibility(card)}
+                        >
+                          {shown ? (
+                            <Icon name="Check" size={12} color={theme.colors.accentForeground} />
+                          ) : null}
+                        </Pressable>
+
+                        <ProviderIcon provider={card.provider} size={16} color={theme.colors.foreground} />
+                        <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>
+                          {card.label}
+                        </Text>
+                        {savedCustom ? (
+                          <Text style={styles.muted}>({fallbackName})</Text>
+                        ) : null}
+                        {card.plan ? (
+                          <View style={styles.badgeTag}>
+                            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
+                              {card.plan}
+                            </Text>
+                          </View>
+                        ) : null}
+                        {originTag ? (
+                          <View style={styles.badgeTag}>
+                            <Text style={{ color: theme.colors.accent, fontSize: 10 }}>
+                              {originTag}
+                            </Text>
+                          </View>
+                        ) : null}
+                      </View>
+
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        <Pressable
+                          accessibilityRole="button"
+                          style={[styles.btnMini, idx === 0 && { opacity: 0.35 }]}
+                          disabled={idx === 0}
+                          onPress={() => void reorderCards(idx, idx - 1)}
+                        >
+                          <Icon name="ArrowUp" size={12} color={theme.colors.foreground} />
+                        </Pressable>
+                        <Pressable
+                          accessibilityRole="button"
+                          style={[styles.btnMini, idx === allCards.length - 1 && { opacity: 0.35 }]}
+                          disabled={idx === allCards.length - 1}
+                          onPress={() => void reorderCards(idx, idx + 1)}
+                        >
+                          <Icon name="ArrowDown" size={12} color={theme.colors.foreground} />
+                        </Pressable>
+                        <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "700", marginLeft: 4 }}>
+                          {pct == null ? "—" : `${widgetMode === "used" ? "用" : "剩"} ${Math.round(pct)}%`}
+                        </Text>
+                      </View>
+                    </View>
+
+                    {renderProgressFill(primary)}
+
+                    <View style={styles.cardTitleRow}>
+                      <Text style={styles.muted}>
+                        {primary ? `${primary.label} · ${formatReset(primary)}` : "无可用配额窗口"}
+                        {card.stale ? " · 上次缓存" : ""}
+                      </Text>
+                      <Text style={styles.muted}>
+                        {secondary
+                          ? `${secondary.label} ${
+                              widgetMode === "used"
+                                ? Math.round(secondary.usedPercent ?? 0)
+                                : Math.round(secondary.remainingPercent ?? 0)
+                            }%`
+                          : ""}
+                        {card.usage?.today ? ` · 今日 ${compactNumber(card.usage.today.totalTokens)}` : ""}
+                        {` · 参数 ${card.id}`}
+                      </Text>
+                    </View>
+
+                    {card.error ? (
+                      <Text style={{ color: theme.colors.statusWarning, fontSize: 11 }}>
+                        读取异常：{card.error}
+                        {card.provider === "codex" && /fetch failed/i.test(card.error)
+                          ? "（若电脑开启了代理，请在 Paseo 启动环境设置 NODE_USE_ENV_PROXY=1，或通过插件设置配置补充配额源）"
+                          : ""}
+                      </Text>
+                    ) : null}
+
+                    <View style={styles.renameRow}>
+                      <TextInput
+                        style={styles.renameInput}
+                        value={draftValue}
+                        maxLength={32}
+                        placeholder="自定义手机端名称（留空恢复默认）"
+                        placeholderTextColor={theme.colors.foregroundMuted}
+                        returnKeyType="done"
+                        onChangeText={(text) =>
+                          setNameDrafts((prev) => ({ ...prev, [card.id]: text }))
+                        }
+                        onSubmitEditing={() => void saveCustomCardName(card, draftValue)}
+                        onBlur={() => void saveCustomCardName(card, draftValue)}
+                      />
+                      {dirtyName ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          style={styles.btnMini}
+                          onPress={() => void saveCustomCardName(card, draftValue)}
+                        >
+                          <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "600" }}>
+                            保存名称
+                          </Text>
+                        </Pressable>
+                      ) : savedCustom ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          style={styles.btnMini}
+                          onPress={() => {
+                            setNameDrafts((prev) => ({ ...prev, [card.id]: "" }));
+                            void saveCustomCardName(card, "");
+                          }}
+                        >
+                          <Text style={styles.muted}>还原</Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
+                  </View>
+                );
+              })
+            ) : (
+              <Text style={styles.muted}>
+                暂未检测到 Paseo 订阅配额，可点右上角「刷新订阅」或在「插件设置 → 补充配额源」接入转发服务 / 智谱 API Key。
+              </Text>
             )}
           </View>
         </View>

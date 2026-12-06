@@ -3,7 +3,8 @@ import { execCommand } from "@getpaseo/plugin/server";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import type { QuotaWindow, SubscriptionCard, UsageTone } from "../shared/types";
+import type { CardOrigin, QuotaWindow, SubscriptionCard, UsageTone } from "../shared/types";
+import { checkQuotaFeedUrl } from "./network";
 
 const ProviderUsageWindowSchema = z.object({
   id: z.string(),
@@ -115,6 +116,62 @@ export function normalizeProviderFamily(rawId: string): { family: string; defaul
   return { family: safe, defaultVendor: safe.charAt(0).toUpperCase() + safe.slice(1) };
 }
 
+function inferKnownFamilyFromText(text: string): { family: string; vendor: string } | null {
+  const lower = text.trim().toLowerCase();
+  if (!lower) return null;
+  if (/\b(chatgpt|openai|codex)\b/.test(lower)) return { family: "codex", vendor: "Codex" };
+  if (/\b(zhipu|glm|z\.ai)\b|智谱/.test(lower)) return { family: "glm", vendor: "GLM" };
+  if (/minimax/.test(lower)) return { family: "minimax", vendor: "MiniMax" };
+  if (/\b(claude|anthropic)\b/.test(lower)) return { family: "claude", vendor: "Claude" };
+  if (/\b(antigravity|gemini)\b/.test(lower)) return { family: "antigravity", vendor: "Antigravity" };
+  if (/\bcursor\b/.test(lower)) return { family: "cursor", vendor: "Cursor" };
+  if (/\bcopilot\b/.test(lower)) return { family: "copilot", vendor: "Copilot" };
+  if (/\b(kimi|moonshot)\b/.test(lower)) return { family: "kimi", vendor: "Kimi" };
+  if (/\bgrok\b/.test(lower)) return { family: "grok", vendor: "Grok" };
+  if (/\bdeepseek\b/.test(lower)) return { family: "deepseek", vendor: "DeepSeek" };
+  if (/\bopenrouter\b/.test(lower)) return { family: "openrouter", vendor: "OpenRouter" };
+  if (/\bopencode\b/.test(lower)) return { family: "opencode", vendor: "OpenCode" };
+  return null;
+}
+
+/**
+ * Resolves upstream vendor + account identity from multi-vendor Paseo UsageSource labels
+ * such as `"Gateway (ChatGPT · alice@example.com)"`, `"Zhipu GLM"`, or `"ChatGPT · 总额度"`.
+ */
+export function parseCompositeUsageLabel(rawLabel: string): {
+  family: string;
+  vendor: string;
+  account: string | null;
+} | null {
+  const trimmed = rawLabel.trim();
+  if (!trimmed) return null;
+  const wrapped = /^[^()·]+\(([^()]+)\)$/.exec(trimmed);
+  const inner = wrapped ? wrapped[1].trim() : trimmed;
+  const parts = inner
+    .split("·")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return null;
+
+  const matched = inferKnownFamilyFromText(parts[0]);
+  if (!matched) return null;
+
+  let account: string | null = null;
+  for (const part of parts.slice(1)) {
+    if (/^(?:来自|from)\b/i.test(part)) continue;
+    if (part === "总额度" || /^total$/i.test(part)) {
+      account = "total";
+      break;
+    }
+    const extracted = extractAccountName(part);
+    if (extracted) {
+      account = extracted;
+      break;
+    }
+  }
+  return { family: matched.family, vendor: matched.vendor, account };
+}
+
 function clampPct(value: number): number {
   return Math.max(0, Math.min(100, Math.round(value * 10) / 10));
 }
@@ -130,7 +187,8 @@ function normalizeWindowLabel(rawLabel: string, shortLabel?: string, durationSec
   const short = sanitizeText(shortLabel || "", 24);
   const combined = `${text} ${short}`.toLowerCase();
 
-  // Extract scope prefix when Paseo includes one (e.g. "Gemini · Weekly", "Claude and GPT · 5h", "general · Interval")
+  // Extract scope prefix when Paseo includes one (e.g. "Gemini · Weekly", "Claude and GPT · 5h"),
+  // but ignore pure time-period prefixes (e.g. "5 小时 · Plus", "每周 · Plus").
   const rawParts = String(rawLabel || "")
     .split("·")
     .map((p) => sanitizeText(p, 24))
@@ -138,7 +196,11 @@ function normalizeWindowLabel(rawLabel: string, shortLabel?: string, durationSec
   let scope = "";
   if (rawParts.length >= 2) {
     const first = rawParts[0].toLowerCase();
-    if (first && first !== "general" && first !== "default" && first !== "primary") {
+    const isPeriodHead =
+      /^(?:\d+(?:\.\d+)?\s*(?:h|hr|hrs|hour|hours|d|day|days|小时|天)|weekly|daily|monthly|5-hour|interval|每周|每日|每月)$/i.test(
+        first,
+      );
+    if (first && !isPeriodHead && first !== "general" && first !== "default" && first !== "primary") {
       scope = rawParts[0]
         .replace(/claude and gpt/i, "3P")
         .replace(/\s+/g, " ")
@@ -152,17 +214,17 @@ function normalizeWindowLabel(rawLabel: string, shortLabel?: string, durationSec
     else if (durationSeconds === 604800 || Math.round(durationSeconds / 86400) === 7) period = "7d";
     else if (durationSeconds < 86400) period = `${Math.max(1, Math.round(durationSeconds / 3600))}h`;
     else period = `${Math.max(1, Math.round(durationSeconds / 86400))}d`;
-  } else if (/\b5\s*(?:h|hr|hrs|hour|hours)\b|5-hour|interval/i.test(combined)) {
+  } else if (/\b5\s*(?:h|hr|hrs|hour|hours)\b|5-hour|interval|5\s*小时/i.test(combined)) {
     period = "5h";
-  } else if (/\bweek|weekly|7\s*d\b/i.test(combined)) {
+  } else if (/\bweek|weekly|7\s*d\b|每周|7\s*天/i.test(combined)) {
     period = "7d";
-  } else if (/\bmonth|monthly|30\s*d\b/i.test(combined)) {
+  } else if (/\bmonth|monthly|30\s*d\b|每月|30\s*天/i.test(combined)) {
     period = "30d";
-  } else if (/\bdaily|24\s*h|1\s*d\b/i.test(combined)) {
+  } else if (/\bdaily|24\s*h|1\s*d\b|每日|24\s*小时|1\s*天/i.test(combined)) {
     period = "24h";
   } else {
-    const hours = /(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)\b/i.exec(combined);
-    const days = /(\d+(?:\.\d+)?)\s*(?:days?|d)\b/i.exec(combined);
+    const hours = /(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h|小时)\b/i.exec(combined) || /(\d+(?:\.\d+)?)\s*小时/.exec(combined);
+    const days = /(\d+(?:\.\d+)?)\s*(?:days?|d|天)\b/i.exec(combined) || /(\d+(?:\.\d+)?)\s*天/.exec(combined);
     if (hours) period = `${hours[1]}h`;
     else if (days) period = `${days[1]}d`;
   }
@@ -251,9 +313,40 @@ interface RawNormalizedSource {
   windows: QuotaWindow[];
 }
 
-function buildCards(items: RawNormalizedSource[], nowMs: number): SubscriptionCard[] {
-  const familyCounts = new Map<string, number>();
+function buildCards(
+  items: RawNormalizedSource[],
+  nowMs: number,
+  origin: CardOrigin = "paseo",
+): SubscriptionCard[] {
+  // Reconcile entries sharing the same (family, account): healthy multi-vendor Paseo
+  // UsageSource cards rescue failing built-in cards for the same account, and duplicate
+  // healthy entries collapse to the first healthy reading.
+  const reconciled: RawNormalizedSource[] = [];
   for (const item of items) {
+    const { family } = normalizeProviderFamily(item.sourceId);
+    const acctKey = item.account ? item.account.toLowerCase() : "";
+    const isHealthy = item.status === "available" && item.windows.length > 0;
+    if (!acctKey) {
+      reconciled.push(item);
+      continue;
+    }
+    const existingIdx = reconciled.findIndex((prev) => {
+      const prevFam = normalizeProviderFamily(prev.sourceId).family;
+      return prevFam === family && (prev.account || "").toLowerCase() === acctKey;
+    });
+    if (existingIdx < 0) {
+      reconciled.push(item);
+      continue;
+    }
+    const prevHealthy =
+      reconciled[existingIdx].status === "available" && reconciled[existingIdx].windows.length > 0;
+    if (!prevHealthy && isHealthy) {
+      reconciled[existingIdx] = item;
+    }
+  }
+
+  const familyCounts = new Map<string, number>();
+  for (const item of reconciled) {
     const { family } = normalizeProviderFamily(item.sourceId);
     familyCounts.set(family, (familyCounts.get(family) || 0) + 1);
   }
@@ -261,14 +354,14 @@ function buildCards(items: RawNormalizedSource[], nowMs: number): SubscriptionCa
   const seenIds = new Set<string>();
   const cards: SubscriptionCard[] = [];
 
-  for (const item of items) {
+  for (const item of reconciled) {
     const { family, defaultVendor } = normalizeProviderFamily(item.sourceId);
     const vendor = item.vendor || defaultVendor;
     const multipleInFamily = (familyCounts.get(family) || 0) > 1;
 
     // Prefer clean sourceId/family when unique; add @account (or ordinal) when multiple cards share a family
     let baseId = family;
-    if (multipleInFamily) {
+    if (multipleInFamily || item.account === "total") {
       if (item.account) {
         baseId = `${family}@${item.account}`;
       } else if (item.sourceId.toLowerCase() !== family) {
@@ -283,7 +376,9 @@ function buildCards(items: RawNormalizedSource[], nowMs: number): SubscriptionCa
     }
     seenIds.add(id);
 
-    const label = item.account && (multipleInFamily || id.includes("@")) ? `${vendor} · ${item.account}` : vendor;
+    const accountDisplay = item.account === "total" ? "总额度" : item.account;
+    const label =
+      accountDisplay && (multipleInFamily || id.includes("@")) ? `${vendor} · ${accountDisplay}` : vendor;
     const updatedAt = item.updatedAt;
     const stale =
       item.status !== "available" || (updatedAt !== null && nowMs - Date.parse(updatedAt) > 15 * 60_000);
@@ -296,6 +391,7 @@ function buildCards(items: RawNormalizedSource[], nowMs: number): SubscriptionCa
       account: item.account,
       plan: sanitizeText(item.plan, 24),
       status: item.status,
+      origin,
       error: item.error,
       stale,
       updatedAt,
@@ -310,6 +406,21 @@ function buildCards(items: RawNormalizedSource[], nowMs: number): SubscriptionCa
 export function normalizeSdkUsageResponse(raw: unknown, nowMs = Date.now()): QuotaFetchResult {
   const parsed = ProviderUsageListSchema.parse(raw ?? {});
   const items: RawNormalizedSource[] = parsed.providers.map((row) => {
+    const knownDirectly = Boolean(KNOWN_FAMILY_MAP[row.providerId.trim().toLowerCase()]);
+    const composite = !knownDirectly ? parseCompositeUsageLabel(row.displayName) : null;
+    if (composite) {
+      return {
+        sourceId: composite.family,
+        vendor: composite.vendor,
+        account: composite.account,
+        plan: row.planLabel || "",
+        status: row.status,
+        error: row.error ? sanitizeText(row.error, 120) : null,
+        updatedAt: normalizeIso(row.fetchedAt) || normalizeIso(parsed.fetchedAt),
+        windows: normalizeWindows(row.windows, nowMs),
+      };
+    }
+
     const { defaultVendor } = normalizeProviderFamily(row.providerId);
     const { vendor, account } = parseProviderDisplayParts(
       row.displayName,
@@ -344,9 +455,16 @@ export function normalizeCliUsageReports(raw: unknown, nowMs = Date.now()): Quot
     const res = UsageReportEntryCliSchema.safeParse(entryRaw);
     if (!res.success) continue;
     const entry = res.data;
-    const { defaultVendor } = normalizeProviderFamily(entry.sourceId);
-    const vendor = sanitizeText(entry.sourceLabel, 28) || defaultVendor;
-    const account = extractAccountName(entry.account?.label);
+    const knownDirectly = Boolean(KNOWN_FAMILY_MAP[entry.sourceId.trim().toLowerCase()]);
+    const composite = !knownDirectly ? parseCompositeUsageLabel(entry.account?.label || "") : null;
+
+    const { defaultVendor } = normalizeProviderFamily(composite ? composite.family : entry.sourceId);
+    const vendor = composite
+      ? composite.vendor
+      : sanitizeText(entry.sourceLabel, 28) || defaultVendor;
+    const account = composite ? composite.account : extractAccountName(entry.account?.label);
+    const sourceId = composite ? composite.family : entry.sourceId;
+
     const updatedAt =
       normalizeIso(entry.report.observedAt) ||
       normalizeIso(entry.successfulAt) ||
@@ -362,7 +480,7 @@ export function normalizeCliUsageReports(raw: unknown, nowMs = Date.now()): Quot
           : "error";
 
     items.push({
-      sourceId: entry.sourceId,
+      sourceId,
       vendor,
       account,
       plan: entry.report.planLabel || "",
@@ -401,7 +519,21 @@ export function resolvePaseoBinary(env: NodeJS.ProcessEnv = process.env): string
 export async function fetchPaseoQuotas(
   paseo: PaseoApi | null,
   nowMs = Date.now(),
+  options: { forceRefresh?: boolean } = {},
 ): Promise<QuotaFetchResult> {
+  if (options.forceRefresh) {
+    try {
+      const binary = resolvePaseoBinary();
+      const { stdout } = await execCommand(binary, ["usage", "ls", "--refresh", "--json"], {
+        timeout: 25_000,
+      });
+      const parsed = JSON.parse(stdout) as unknown;
+      return normalizeCliUsageReports(parsed, nowMs);
+    } catch {
+      // Fall back to SDK if the CLI refresh command fails.
+    }
+  }
+
   if (paseo) {
     try {
       const payload = await paseo.providers.listUsage();
@@ -412,7 +544,362 @@ export async function fetchPaseoQuotas(
   }
 
   const binary = resolvePaseoBinary();
-  const { stdout } = await execCommand(binary, ["usage", "ls", "--json"], { timeout: 20_000 });
+  const args = options.forceRefresh ? ["usage", "ls", "--refresh", "--json"] : ["usage", "ls", "--json"];
+  const { stdout } = await execCommand(binary, args, { timeout: 25_000 });
   const parsed = JSON.parse(stdout) as unknown;
   return normalizeCliUsageReports(parsed, nowMs);
+}
+
+function finiteNum(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+async function fetchJsonWithTimeout(
+  fetcher: typeof fetch,
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs = 12_000,
+): Promise<unknown> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetcher(url, { method: "GET", headers, signal: controller.signal });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Normalizes an arbitrary gateway / external JSON quota list into Paseo SubscriptionCards.
+ * Accepts `[...]`, `{ data: [...] }`, `{ subscriptions: [...] }`, or `{ providers: [...] }`.
+ */
+export function normalizeExternalQuotaFeed(raw: unknown, nowMs = Date.now()): SubscriptionCard[] {
+  const root = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
+  const rows = Array.isArray(raw)
+    ? raw
+    : root && Array.isArray(root.data)
+      ? root.data
+      : root && Array.isArray(root.subscriptions)
+        ? root.subscriptions
+        : root && Array.isArray(root.providers)
+          ? root.providers
+          : [];
+
+  const items: RawNormalizedSource[] = [];
+  for (const rowRaw of rows) {
+    if (!rowRaw || typeof rowRaw !== "object" || Array.isArray(rowRaw)) continue;
+    const row = rowRaw as Record<string, unknown>;
+    const rawProvider = sanitizeText(row.provider ?? row.sourceId ?? row.id ?? "", 40);
+    if (!rawProvider) continue;
+
+    const { defaultVendor } = normalizeProviderFamily(rawProvider);
+    const vendor = sanitizeText(row.vendor ?? row.name ?? row.label ?? defaultVendor, 28) || defaultVendor;
+    const rawAccount =
+      row.user ??
+      (row.account && typeof row.account === "object" && !Array.isArray(row.account)
+        ? (row.account as Record<string, unknown>).label
+        : row.account);
+    const account = extractAccountName(rawAccount);
+    const plan = sanitizeText(row.plan ?? row.planLabel ?? "", 24);
+    const updatedAt = normalizeIso(row.readAt ?? row.updatedAt ?? row.fetchedAt ?? row.observedAt);
+
+    const rawWindows = Array.isArray(row.windows) ? row.windows : [];
+    const windows: QuotaWindow[] = [];
+    for (let i = 0; i < rawWindows.length; i++) {
+      const wRaw = rawWindows[i];
+      if (!wRaw || typeof wRaw !== "object" || Array.isArray(wRaw)) continue;
+      const w = wRaw as Record<string, unknown>;
+      const rawName = sanitizeText(w.label ?? w.name ?? "Quota", 32) || "Quota";
+      const label = normalizeWindowLabel(
+        rawName,
+        typeof w.shortLabel === "string" ? w.shortLabel : undefined,
+        typeof w.durationSeconds === "number" ? w.durationSeconds : undefined,
+      );
+      let usedPct = finiteNum(w.usedPct ?? w.usedPercent ?? w.used_percent ?? w.used);
+      let remainingPct = finiteNum(w.remainingPct ?? w.remainingPercent ?? w.remaining_percent ?? w.remaining);
+      if (usedPct !== null) usedPct = clampPct(usedPct);
+      if (remainingPct !== null) remainingPct = clampPct(remainingPct);
+      if (remainingPct === null && usedPct !== null) remainingPct = clampPct(100 - usedPct);
+      if (usedPct === null && remainingPct !== null) usedPct = clampPct(100 - remainingPct);
+      if (usedPct === null && remainingPct === null) continue;
+
+      const resetsAt = normalizeIso(w.resetsAt ?? w.resets_at);
+      const expired = Boolean(resetsAt && Date.parse(resetsAt) <= nowMs);
+      const consumed = usedPct ?? 0;
+      const tone: UsageTone = consumed >= 90 ? "danger" : consumed >= 75 ? "warning" : "ok";
+      const id = sanitizeText(w.id ?? `${label}-${i + 1}`, 48) || `window-${i + 1}`;
+      windows.push({
+        id,
+        label,
+        shortLabel: typeof w.shortLabel === "string" ? sanitizeText(w.shortLabel, 24) : undefined,
+        remainingPercent: remainingPct,
+        usedPercent: usedPct,
+        resetsAt,
+        durationSeconds: finiteNum(w.durationSeconds),
+        expired,
+        tone,
+      });
+    }
+
+    const sortedWindows = windows.sort((a, b) => windowPriority(a) - windowPriority(b));
+    items.push({
+      sourceId: rawProvider,
+      vendor,
+      account,
+      plan,
+      status: sortedWindows.length > 0 ? "available" : "unavailable",
+      error: typeof row.error === "string" ? sanitizeText(row.error, 120) : null,
+      updatedAt,
+      windows: sortedWindows,
+    });
+  }
+
+  return buildCards(items, nowMs, "extra-feed");
+}
+
+export async function fetchExternalQuotaFeed(
+  url: string,
+  token?: string,
+  fetcher: typeof fetch = fetch,
+  nowMs = Date.now(),
+): Promise<SubscriptionCard[]> {
+  const checked = checkQuotaFeedUrl(url);
+  if (!checked.ok) throw new Error(checked.error);
+  if (checked.empty) throw new Error("External quota feed URL is empty.");
+
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (token?.trim()) headers.Authorization = `Bearer ${token.trim()}`;
+  const json = await fetchJsonWithTimeout(fetcher, checked.url, headers);
+  return normalizeExternalQuotaFeed(json, nowMs);
+}
+
+/**
+ * Parses Zhipu BigModel (`open.bigmodel.cn`) / Z.ai (`api.z.ai`) monitor quota responses.
+ */
+export function normalizeZhipuQuotaResponse(raw: unknown, nowMs = Date.now()): SubscriptionCard | null {
+  const root = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+  const data = root?.data && typeof root.data === "object" ? (root.data as Record<string, unknown>) : root;
+  const limits = data && Array.isArray(data.limits) ? data.limits : [];
+
+  const windows: QuotaWindow[] = [];
+  for (let i = 0; i < limits.length; i++) {
+    const entry = limits[i];
+    if (!entry || typeof entry !== "object") continue;
+    const item = entry as Record<string, unknown>;
+    const pct = finiteNum(item.percentage ?? item.usedPct ?? item.used);
+    if (pct === null) continue;
+    const usedPct = clampPct(pct);
+    const remainingPct = clampPct(100 - usedPct);
+
+    const type = String(item.type || "").toUpperCase();
+    const unit = finiteNum(item.unit);
+    const count = finiteNum(item.number);
+    let label = "Quota";
+    if (type === "TIME_LIMIT") {
+      label = "MCP";
+    } else if (unit === 3) {
+      label = `${Math.max(1, count ?? 5)}h`;
+    } else if (unit === 6) {
+      label = `${Math.max(1, count ?? 7)}d`;
+    } else if (unit === 5) {
+      label = `${Math.max(1, count ?? 1)}d`;
+    } else if (typeof item.label === "string" && item.label.trim()) {
+      label = normalizeWindowLabel(item.label);
+    }
+
+    let resetsAt: string | null = null;
+    const nextReset = item.nextResetTime ?? item.resetsAt;
+    if (typeof nextReset === "number" && Number.isFinite(nextReset) && nextReset > 0) {
+      resetsAt = new Date(nextReset).toISOString();
+    } else if (typeof nextReset === "string" && nextReset.trim()) {
+      const asNum = Number(nextReset);
+      if (Number.isFinite(asNum) && asNum > 1_000_000_000) {
+        resetsAt = new Date(asNum < 10_000_000_000 ? asNum * 1000 : asNum).toISOString();
+      } else {
+        resetsAt = normalizeIso(nextReset);
+      }
+    }
+
+    const expired = Boolean(resetsAt && Date.parse(resetsAt) <= nowMs);
+    windows.push({
+      id: `${type.toLowerCase() || "limit"}-${i + 1}`,
+      label,
+      remainingPercent: remainingPct,
+      usedPercent: usedPct,
+      resetsAt,
+      durationSeconds: unit === 3 ? (count ?? 5) * 3600 : unit === 6 ? (count ?? 7) * 86400 : null,
+      expired,
+      tone: usedPct >= 90 ? "danger" : usedPct >= 75 ? "warning" : "ok",
+    });
+  }
+
+  if (windows.length === 0) return null;
+  windows.sort((a, b) => windowPriority(a) - windowPriority(b));
+
+  return {
+    id: "glm",
+    provider: "glm",
+    vendor: "GLM",
+    label: "GLM",
+    account: null,
+    plan: "Coding Plan",
+    status: "available",
+    origin: "zhipu",
+    error: null,
+    stale: false,
+    updatedAt: new Date(nowMs).toISOString(),
+    windows,
+    usage: null,
+  };
+}
+
+export async function fetchZhipuQuota(
+  region: "bigmodel-cn" | "z-ai",
+  apiKey: string,
+  fetcher: typeof fetch = fetch,
+  nowMs = Date.now(),
+): Promise<SubscriptionCard | null> {
+  const token = apiKey.trim();
+  if (!token) throw new Error("Zhipu / Z.ai API Key is required.");
+  const url =
+    region === "bigmodel-cn"
+      ? "https://open.bigmodel.cn/api/monitor/usage/quota/limit"
+      : "https://api.z.ai/api/monitor/usage/quota/limit";
+  const json = await fetchJsonWithTimeout(fetcher, url, {
+    Authorization: `Bearer ${token}`,
+    Accept: "application/json",
+  });
+  return normalizeZhipuQuotaResponse(json, nowMs);
+}
+
+/**
+ * Merges Paseo primary cards with supplemental cards and preserves last-good
+ * windows on any card experiencing a transient error (`fetch failed`, etc.).
+ */
+export function mergeQuotaCards(
+  primary: SubscriptionCard[],
+  extras: SubscriptionCard[],
+  previous: SubscriptionCard[],
+  nowMs = Date.now(),
+): SubscriptionCard[] {
+  const primaryFamilyCount = new Map<string, number>();
+  for (const card of primary) {
+    primaryFamilyCount.set(card.provider, (primaryFamilyCount.get(card.provider) || 0) + 1);
+  }
+  const extraFamilyCount = new Map<string, number>();
+  for (const card of extras) {
+    extraFamilyCount.set(card.provider, (extraFamilyCount.get(card.provider) || 0) + 1);
+  }
+
+  const usedExtras = new Set<number>();
+  const merged: SubscriptionCard[] = primary.map((pCard) => ({ ...pCard, origin: pCard.origin || "paseo" }));
+
+  for (let pIdx = 0; pIdx < merged.length; pIdx++) {
+    const pCard = merged[pIdx];
+    const pAcct = (pCard.account || "").toLowerCase();
+
+    let matchIdx = extras.findIndex((eCard, idx) => {
+      if (usedExtras.has(idx) || eCard.provider !== pCard.provider) return false;
+      const eAcct = (eCard.account || "").toLowerCase();
+      return Boolean(pAcct && eAcct && pAcct === eAcct);
+    });
+
+    if (matchIdx < 0) {
+      matchIdx = extras.findIndex((eCard, idx) => {
+        if (usedExtras.has(idx) || eCard.provider !== pCard.provider) return false;
+        const eAcct = (eCard.account || "").toLowerCase();
+        if (pAcct && eAcct && pAcct !== eAcct) return false;
+        return (primaryFamilyCount.get(pCard.provider) || 0) === 1 && (extraFamilyCount.get(pCard.provider) || 0) === 1;
+      });
+    }
+
+    if (matchIdx >= 0) {
+      usedExtras.add(matchIdx);
+      const extra = extras[matchIdx];
+      const pHealthy = pCard.status === "available" && pCard.windows.length > 0;
+      const eHealthy = extra.status === "available" && extra.windows.length > 0;
+      if (!pHealthy && eHealthy) {
+        merged[pIdx] = {
+          ...pCard,
+          status: "available",
+          error: null,
+          stale: false,
+          origin: extra.origin || "extra-feed",
+          plan: pCard.plan || extra.plan,
+          updatedAt: extra.updatedAt || pCard.updatedAt,
+          windows: extra.windows,
+        };
+      }
+    }
+  }
+
+  const seenIds = new Set(merged.map((c) => c.id));
+  const combinedFamilyCounts = new Map(primaryFamilyCount);
+  extras.forEach((eCard, idx) => {
+    if (!usedExtras.has(idx)) {
+      combinedFamilyCounts.set(eCard.provider, (combinedFamilyCounts.get(eCard.provider) || 0) + 1);
+    }
+  });
+
+  extras.forEach((eCard, idx) => {
+    if (usedExtras.has(idx)) return;
+    const multipleInFamily = (combinedFamilyCounts.get(eCard.provider) || 0) > 1;
+    let baseId = eCard.provider;
+    if (multipleInFamily) {
+      baseId = eCard.account ? `${eCard.provider}@${eCard.account}` : eCard.id;
+    }
+    let id = baseId;
+    let suffix = 2;
+    while (seenIds.has(id)) {
+      id = `${baseId}-${suffix}`;
+      suffix += 1;
+    }
+    seenIds.add(id);
+
+    const label =
+      eCard.account && (multipleInFamily || id.includes("@"))
+        ? `${eCard.vendor} · ${eCard.account}`
+        : eCard.label || eCard.vendor;
+
+    merged.push({
+      ...eCard,
+      id,
+      label,
+      origin: eCard.origin || "extra-feed",
+    });
+  });
+
+  // Preserve last-known good windows per card if current read failed or returned empty
+  const restored = merged.map((card) => {
+    if (card.status === "available" && card.windows.length > 0) {
+      return card;
+    }
+    const acct = (card.account || "").toLowerCase();
+    const prev =
+      previous.find((p) => p.id === card.id && p.windows.length > 0) ||
+      previous.find(
+        (p) =>
+          p.provider === card.provider &&
+          (p.account || "").toLowerCase() === acct &&
+          p.windows.length > 0,
+      );
+    if (!prev) return card;
+
+    return {
+      ...card,
+      stale: true,
+      plan: card.plan || prev.plan,
+      updatedAt: card.updatedAt || prev.updatedAt,
+      windows: prev.windows.map((w) => ({
+        ...w,
+        expired: Boolean(w.resetsAt && Date.parse(w.resetsAt) <= nowMs),
+      })),
+    };
+  });
+
+  return sortCards(restored);
 }

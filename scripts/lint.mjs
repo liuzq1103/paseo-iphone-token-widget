@@ -137,9 +137,34 @@ for (const scriptName of ["UsageWidget.js", "SetupUsageWidget.js"]) {
   } else {
     const tplText = readFileSync(tplPath, "utf8");
     const marker = scriptName === "UsageWidget.js" ? "USAGE_WIDGET_SOURCE" : "SETUP_USAGE_WIDGET_SOURCE";
-    if (!tplText.includes(marker)) {
-      fail(`server/templates/${tplName} missing ${marker}`);
+    if (!tplText.includes(marker) || !tplText.includes(JSON.stringify(source))) {
+      fail(`server/templates/${tplName} is out of sync with scriptable/${scriptName}`);
     }
+  }
+}
+
+// 5b. Security & honesty checks on Scriptable setup and Gist visibility wording
+const setupPath = path.join(ROOT, "scriptable", "SetupUsageWidget.js");
+if (existsSync(setupPath)) {
+  const setupText = readFileSync(setupPath, "utf8");
+  if (/fm\.writeString|writeString\(|\/scriptable\/UsageWidget\.js/i.test(setupText)) {
+    fail("scriptable/SetupUsageWidget.js must not download or write remote widget code");
+  }
+}
+
+const unlistedFiles = [
+  path.join(ROOT, "OVERVIEW.md"),
+  path.join(ROOT, "OVERVIEW.zh-CN.md"),
+  path.join(ROOT, "index.server.ts"),
+  path.join(ROOT, "server", "cloudPush.ts"),
+  ...walkFiles(path.join(ROOT, "client")),
+  ...walkFiles(path.join(ROOT, "scriptable")),
+].filter((f) => existsSync(f));
+
+for (const file of unlistedFiles) {
+  const text = readFileSync(file, "utf8");
+  if (/private\s+gist|私有\s*gist/i.test(text)) {
+    fail(`${path.relative(ROOT, file)} describes secret Gist as private instead of unlisted`);
   }
 }
 

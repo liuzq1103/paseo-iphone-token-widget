@@ -49,6 +49,9 @@ export const CardTodayUsageSchema = z.object({
 });
 export type CardTodayUsage = z.infer<typeof CardTodayUsageSchema>;
 
+export const CardOriginSchema = z.enum(["paseo", "extra-feed", "zhipu"]);
+export type CardOrigin = z.infer<typeof CardOriginSchema>;
+
 export const SubscriptionCardSchema = z.object({
   id: z.string(),
   provider: z.string(),
@@ -57,6 +60,7 @@ export const SubscriptionCardSchema = z.object({
   account: z.string().nullable(),
   plan: z.string(),
   status: z.enum(["available", "unavailable", "error"]),
+  origin: CardOriginSchema.optional(),
   error: z.string().nullable().optional(),
   stale: z.boolean(),
   updatedAt: z.string().nullable(),
@@ -189,11 +193,25 @@ export const CloudStatusSchema = z.object({
 });
 export type CloudStatus = z.infer<typeof CloudStatusSchema>;
 
+export const ExtraQuotaStatusSchema = z.object({
+  extraFeedConfigured: z.boolean(),
+  extraFeedUrl: z.string(),
+  hasExtraFeedToken: z.boolean(),
+  extraFeedError: z.string(),
+  extraFeedCount: z.number(),
+  zhipuRegion: z.enum(["disabled", "bigmodel-cn", "z-ai"]),
+  hasZhipuKey: z.boolean(),
+  zhipuError: z.string(),
+});
+export type ExtraQuotaStatus = z.infer<typeof ExtraQuotaStatusSchema>;
+
 export const WidgetStatusPayloadSchema = z.object({
   overview: OverviewPayloadSchema,
   allSubscriptions: z.array(SubscriptionCardSchema),
+  shownIds: z.array(z.string()),
   direct: DirectStatusSchema,
   cloud: CloudStatusSchema,
+  extraQuota: ExtraQuotaStatusSchema,
   devices: z.array(DeviceSummarySchema),
   qrSvg: z.string(),
   qrTargetLabel: z.string(),

@@ -1,0 +1,203 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import {
+  UsageCollector,
+  orderAllCards,
+  sanitizeForCloud,
+  selectAndOrderCards,
+} from "../server/collector";
+import { normalizeZhipuQuotaResponse } from "../server/quotas";
+import { WidgetSettingsSchema } from "../shared/settings";
+import type { DisplayOptions, OverviewPayload, SubscriptionCard } from "../shared/types";
+
+function card(id: string, provider: string, label: string, account: string | null = null): SubscriptionCard {
+  return {
+    id,
+    provider,
+    vendor: label.split(" · ")[0],
+    label,
+    account,
+    plan: "Pro",
+    status: "available",
+    origin: "paseo",
+    error: null,
+    stale: false,
+    updatedAt: "2026-12-06T12:00:00.000Z",
+    windows: [{ id: "w1", label: "5h", remainingPercent: 80, usedPercent: 20, resetsAt: null }],
+    usage: null,
+  };
+}
+
+test("orderAllCards and selectAndOrderCards honor desktop order, hidden list, follow-all, and floor", () => {
+  const cards = [
+    card("codex", "codex", "Codex"),
+    card("antigravity", "antigravity", "Antigravity"),
+    card("minimax", "minimax", "MiniMax"),
+    card("glm", "glm", "GLM"),
+  ];
+
+  const display: DisplayOptions = {
+    subscriptions: ["*"],
+    subscriptionHidden: ["antigravity"],
+    subscriptionOrder: ["glm", "minimax", "antigravity", "codex"],
+    widgetMode: "remaining",
+    widgetCard: "minimax",
+    names: {},
+  };
+
+  assert.deepEqual(
+    orderAllCards(cards, display).map((c) => c.id),
+    ["glm", "minimax", "antigravity", "codex"],
+  );
+  assert.deepEqual(
+    selectAndOrderCards(cards, display).map((c) => c.id),
+    ["glm", "minimax", "codex"],
+  );
+
+  // Manual pick mode skips newly appeared cards not listed in subscriptions
+  const manualDisplay: DisplayOptions = {
+    ...display,
+    subscriptions: ["glm", "codex"],
+    subscriptionHidden: [],
+  };
+  assert.deepEqual(
+    selectAndOrderCards(cards, manualDisplay).map((c) => c.id),
+    ["glm", "codex"],
+  );
+
+  // Floor keeps at least 1 card even if all are hidden
+  const allHidden: DisplayOptions = {
+    ...display,
+    subscriptionHidden: ["codex", "antigravity", "minimax", "glm"],
+  };
+  assert.deepEqual(
+    selectAndOrderCards(cards, allHidden).map((c) => c.id),
+    ["glm"],
+  );
+});
+
+test("sanitizeForCloud remaps multi-account widgetCard IDs and keeps custom labels", () => {
+  const base: OverviewPayload = {
+    schemaVersion: 1,
+    source: "paseo",
+    generatedAt: "2026-12-06T12:00:00.000Z",
+    timezone: "UTC",
+    hostLabel: "dev-pc",
+    sources: {
+      quotas: { state: "ok", observedAt: "2026-12-06T12:00:00.000Z" },
+      today: { state: "ok", observedAt: "2026-12-06T12:00:00.000Z" },
+      week: { state: "ok", observedAt: "2026-12-06T12:00:00.000Z" },
+    },
+    display: {
+      subscriptions: ["*"],
+      subscriptionHidden: [],
+      subscriptionOrder: [],
+      widgetMode: "remaining",
+      widgetCard: "codex@beta",
+      names: { "codex@beta": "Work Codex" },
+    },
+    subscriptions: [
+      card("codex@alpha", "codex", "Codex · alpha", "alpha"),
+      card("codex@beta", "codex", "Work Codex", "beta"),
+    ],
+    usage: { today: null, week: null },
+    trend: [],
+    rankings: { models: [], providers: [], agents: [] },
+  };
+
+  const out = sanitizeForCloud(base);
+  assert.equal(out.subscriptions[0].id, "codex#1");
+  assert.equal(out.subscriptions[0].label, "Codex #1");
+  assert.equal(out.subscriptions[1].id, "codex#2");
+  assert.equal(out.subscriptions[1].label, "Work Codex");
+  assert.equal(out.display.widgetCard, "codex#2");
+  assert.deepEqual(out.display.names, {});
+});
+
+test("UsageCollector merges supplemental Zhipu quota, auto-retries error once, and keeps last good on outage", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "paseo-collector-"));
+  try {
+    let settings = WidgetSettingsSchema.parse({
+      zhipuRegion: "bigmodel-cn",
+      subscriptionOrder: ["glm", "codex"],
+    });
+    let failPaseo = false;
+    let clockMs = Date.parse("2026-12-06T12:00:00.000Z");
+
+    const collector = new UsageCollector({
+      snapshotFile: path.join(dir, "snapshot.json"),
+      tokenCacheFile: path.join(dir, "token-cache.json"),
+      getPaseoApi: () => null,
+      getSettings: () => settings,
+      getSecrets: () => ({ zhipuApiKey: "zk-test" }),
+      fetchQuotas: async (_api, ts) => {
+        if (failPaseo) throw new Error("fetch failed");
+        return {
+          observedAt: new Date(ts).toISOString(),
+          via: "sdk",
+          cards: [card("codex", "codex", "Codex")],
+        };
+      },
+      fetchZhipu: async (_reg, _key, ts) =>
+        normalizeZhipuQuotaResponse(
+          { data: { limits: [{ type: "TOKENS_LIMIT", unit: 3, number: 5, percentage: 12 }] } },
+          ts,
+        ),
+      scanTokens: async (_cache, ts) => ({
+        observedAt: new Date(ts).toISOString(),
+        timezone: "UTC",
+        todayDay: "2026-12-06",
+        today: {
+          requests: 1,
+          errors: 0,
+          inputTokens: 100,
+          outputTokens: 20,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+          totalTokens: 120,
+          cacheHitPercent: 0,
+        },
+        week: {
+          requests: 1,
+          errors: 0,
+          inputTokens: 100,
+          outputTokens: 20,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+          totalTokens: 120,
+          cacheHitPercent: 0,
+        },
+        todayByProvider: {},
+        trend: [],
+        rankings: { models: [], providers: [], agents: [] },
+        scannedFiles: 1,
+      }),
+      clock: () => clockMs,
+    });
+
+    await collector.refresh(false);
+    const first = collector.projectOverview();
+    assert.deepEqual(
+      first.subscriptions.map((c) => c.id),
+      ["glm", "codex"],
+    );
+    assert.equal(first.subscriptions[0].windows[0].remainingPercent, 88);
+
+    // Next refresh fails Paseo completely -> cached codex preserved & marked stale, zhipu stays fresh
+    failPaseo = true;
+    clockMs += 60_000;
+    await collector.refresh(false);
+    const second = collector.projectOverview();
+    assert.equal(second.sources.quotas.state, "stale");
+    assert.equal(second.subscriptions.find((c) => c.id === "codex")?.windows[0].remainingPercent, 80);
+    assert.equal(second.subscriptions.find((c) => c.id === "codex")?.stale, true);
+    assert.equal(second.subscriptions.find((c) => c.id === "glm")?.windows[0].remainingPercent, 88);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

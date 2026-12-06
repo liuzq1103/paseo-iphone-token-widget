@@ -41,11 +41,39 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
   const [webhookPushDraft, setWebhookPushDraft] = useState<string>("");
   const [webhookPullDraft, setWebhookPullDraft] = useState<string>("");
   const [intervalDraft, setIntervalDraft] = useState<string>("");
+  const [extraUrlDraft, setExtraUrlDraft] = useState<string>("");
 
   const [githubTokenDraft, setGithubTokenDraft] = useState<string>("");
   const [pushTokenDraft, setPushTokenDraft] = useState<string>("");
   const [pullTokenDraft, setPullTokenDraft] = useState<string>("");
+  const [extraTokenDraft, setExtraTokenDraft] = useState<string>("");
+  const [zhipuKeyDraft, setZhipuKeyDraft] = useState<string>("");
   const hydratedRef = useRef(false);
+
+  const secretMutation = useMutation({
+    mutationFn: saveSecrets,
+    onSuccess: () => {
+      toast.show("凭据已安全保存（本机 0600 文件）", { variant: "success" });
+      setGithubTokenDraft("");
+      setPushTokenDraft("");
+      setPullTokenDraft("");
+      setExtraTokenDraft("");
+      setZhipuKeyDraft("");
+      void queryClient.invalidateQueries({ queryKey: ["widget-status", host.id] });
+    },
+    onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
+  });
+
+  const testMutation = useMutation({
+    mutationFn: (target: "direct" | "cloud-push" | "cloud-pull" | "extra-quota" | "zhipu-quota") =>
+      runTest({ target }),
+    onSuccess: (res) => {
+      if (res.ok) toast.show(`${res.detail} (${res.latencyMs}ms)`, { variant: "success" });
+      else toast.error(res.error || res.detail);
+      void queryClient.invalidateQueries({ queryKey: ["widget-status", host.id] });
+    },
+    onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
+  });
 
   useEffect(() => {
     if (settings.status === "ready" && !hydratedRef.current) {
@@ -59,6 +87,7 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
       setWebhookPushDraft(v.webhookPushUrl);
       setWebhookPullDraft(v.webhookPullUrl);
       setIntervalDraft(String(v.cloudPushIntervalSec));
+      setExtraUrlDraft(v.extraQuotaUrl);
     }
   }, [settings]);
 
@@ -88,28 +117,6 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
     }
   }
 
-  const secretMutation = useMutation({
-    mutationFn: saveSecrets,
-    onSuccess: () => {
-      toast.show("凭据已安全保存（本机 0600 文件）", { variant: "success" });
-      setGithubTokenDraft("");
-      setPushTokenDraft("");
-      setPullTokenDraft("");
-      void queryClient.invalidateQueries({ queryKey: ["widget-status", host.id] });
-    },
-    onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
-  });
-
-  const testMutation = useMutation({
-    mutationFn: (target: "direct" | "cloud-push" | "cloud-pull") => runTest({ target }),
-    onSuccess: (res) => {
-      if (res.ok) toast.show(`${res.detail} (${res.latencyMs}ms)`, { variant: "success" });
-      else toast.error(res.error || res.detail);
-      void queryClient.invalidateQueries({ queryKey: ["widget-status", host.id] });
-    },
-    onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
-  });
-
   const lanOptions = [
     { label: "自动选择第一个局域网网卡", value: "" },
     ...(statusQuery.data?.direct.lanCandidates || []).flatMap((iface) =>
@@ -121,6 +128,7 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
   ];
 
   const cloud = statusQuery.data?.cloud;
+  const extra = statusQuery.data?.extraQuota;
   const cardOptions = [
     { label: "自动（优先今日有流量的卡片）", value: "" },
     ...(statusQuery.data?.allSubscriptions || []).map((c) => ({
@@ -206,6 +214,86 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
+      <SettingsSection title="补充配额源（中转转发 / 智谱直连，可选）">
+        <SettingsCard>
+          <SettingsInput
+            label="外部配额 JSON 源 URL"
+            hint="用于补充未在 Paseo 登录的转发订阅或备用读取端（如本地路由网关的配额 JSON 接口或 HTTPS 端点；公网禁止明文 HTTP）"
+            initialValue={extraUrlDraft || values.extraQuotaUrl}
+            onChangeText={setExtraUrlDraft}
+            placeholder="http://127.0.0.1:3425/v1/..."
+          />
+          <SettingsAction
+            label="保存外部配额源 URL"
+            hint={
+              extra?.extraFeedConfigured
+                ? extra.extraFeedError
+                  ? `最近读取异常：${extra.extraFeedError}`
+                  : `当前已接入 ${extra.extraFeedCount} 张外部卡片`
+                : "未配置外部配额源（留空即禁用）"
+            }
+            actionLabel="保存 URL"
+            onPress={() => void patchAndSave({ extraQuotaUrl: extraUrlDraft.trim() })}
+          />
+          <SettingsInput
+            label="外部配额源 Bearer Token（可选）"
+            hint={extra?.hasExtraFeedToken ? "当前已保存（留空并点清除可移除）" : "本机或无鉴权接口无需填写"}
+            initialValue=""
+            secureTextEntry
+            onChangeText={setExtraTokenDraft}
+            placeholder="可选鉴权令牌"
+          />
+          <SettingsAction
+            label="保存 / 清除外部源 Token"
+            actionLabel={extraTokenDraft.trim() ? "保存 Token" : "清除 Token"}
+            onPress={() =>
+              secretMutation.mutate({
+                extraQuotaToken: extraTokenDraft.trim() || null,
+              })
+            }
+          />
+          <SettingsAction
+            label="测试并立即同步外部配额源"
+            actionLabel="测试外部源"
+            onPress={() => testMutation.mutate("extra-quota")}
+          />
+
+          <SettingsSelect<"disabled" | "bigmodel-cn" | "z-ai">
+            label="智谱 GLM / Z.ai 直连配额（可选）"
+            hint="若通过 Claude 转发使用智谱 GLM Coding Plan 且 Paseo 内未配置 Z.ai 凭据，可直接填智谱 Key 获取官方剩余额度"
+            value={values.zhipuRegion}
+            options={[
+              { label: "关闭", value: "disabled" },
+              { label: "智谱开放平台（open.bigmodel.cn）", value: "bigmodel-cn" },
+              { label: "Z.ai 国际版（api.z.ai）", value: "z-ai" },
+            ]}
+            onValueChange={(zhipuRegion) => void patchAndSave({ zhipuRegion })}
+          />
+          <SettingsInput
+            label="智谱 / Z.ai API Key"
+            hint={extra?.hasZhipuKey ? "当前已保存" : "未设置"}
+            initialValue=""
+            secureTextEntry
+            onChangeText={setZhipuKeyDraft}
+            placeholder="智谱 API Key"
+          />
+          <SettingsAction
+            label="保存 / 清除智谱 API Key"
+            actionLabel={zhipuKeyDraft.trim() ? "保存 Key" : "清除 Key"}
+            onPress={() =>
+              secretMutation.mutate({
+                zhipuApiKey: zhipuKeyDraft.trim() || null,
+              })
+            }
+          />
+          <SettingsAction
+            label="测试智谱直连配额"
+            actionLabel="测试智谱"
+            onPress={() => testMutation.mutate("zhipu-quota")}
+          />
+        </SettingsCard>
+      </SettingsSection>
+
       <SettingsSection title="无 Tailscale 兜底：云端快照推送">
         <SettingsCard>
           <SettingsSwitch
@@ -218,9 +306,14 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
             label="云端存储方式"
             value={values.cloudProvider}
             options={[
-              { label: "GitHub Private Gist（免部署）", value: "github-gist" },
-              { label: "自定义 HTTPS Webhook / Worker", value: "webhook" },
+              { label: "GitHub Secret Gist（未列出链接 · 免部署）", value: "github-gist" },
+              { label: "自定义 HTTPS Webhook / Worker（严格鉴权推荐）", value: "webhook" },
             ]}
+            hint={
+              values.cloudProvider === "github-gist"
+                ? "GitHub Secret Gist 为未列出（unlisted）而非严格私有，任何知道链接的人都可读取脱敏快照 JSON；如需严格鉴权请改用 HTTPS Webhook + Pull Token。"
+                : "通过 Bearer Token 鉴权的独立 HTTPS 端点保护快照读取。"
+            }
             onValueChange={(cloudProvider) => void patchAndSave({ cloudProvider })}
           />
           <SettingsInput
@@ -233,8 +326,8 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
           {values.cloudProvider === "github-gist" ? (
             <>
               <SettingsInput
-                label="GitHub Private Gist ID"
-                hint="留空将在首次推送时自动为你创建一个 Secret Gist"
+                label="GitHub Secret Gist ID（未列出链接）"
+                hint="留空将在首次推送时自动创建一个未列出（unlisted）的 Secret Gist；知道链接即可读取脱敏 JSON"
                 initialValue={gistIdDraft || cloud?.gistId || values.gistId}
                 onChangeText={setGistIdDraft}
                 placeholder="留空自动创建"
