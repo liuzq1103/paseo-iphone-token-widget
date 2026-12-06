@@ -52,6 +52,9 @@ export type CardTodayUsage = z.infer<typeof CardTodayUsageSchema>;
 export const CardOriginSchema = z.enum(["paseo", "extra-feed"]);
 export type CardOrigin = z.infer<typeof CardOriginSchema>;
 
+export const SourcePreferenceSchema = z.enum(["auto", "paseo", "extra-feed", "both"]);
+export type SourcePreference = z.infer<typeof SourcePreferenceSchema>;
+
 export const SubscriptionCardSchema = z.object({
   id: z.string(),
   provider: z.string(),
@@ -61,6 +64,8 @@ export const SubscriptionCardSchema = z.object({
   plan: z.string(),
   status: z.enum(["available", "unavailable", "error"]),
   origin: CardOriginSchema.optional(),
+  availableOrigins: z.array(CardOriginSchema).optional(),
+  duplicateKey: z.string().optional(),
   error: z.string().nullable().optional(),
   stale: z.boolean(),
   updatedAt: z.string().nullable(),

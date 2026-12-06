@@ -33,6 +33,8 @@ export const STRATEGY_MS: Record<RefreshStrategy, number> = {
 interface StoredSnapshot {
   version: 1;
   quotas: QuotaFetchResult | null;
+  primaryQuotas?: QuotaFetchResult | null;
+  extraQuotas?: SubscriptionCard[];
   tokens: TokenAggregationResult | null;
 }
 
@@ -122,8 +124,9 @@ export function sanitizeForCloud(overview: OverviewPayload): OverviewPayload {
         : card.vendor;
     const nextId = card.account ? `${card.provider}#${count}` : card.id;
     idMap.set(card.id, nextId);
+    const { availableOrigins: _ao, duplicateKey: _dk, ...restCard } = card;
     return {
-      ...card,
+      ...restCard,
       id: nextId,
       account: null,
       label,
@@ -163,6 +166,8 @@ export function displayFromSettings(settings: WidgetSettings): DisplayOptions {
 
 export class UsageCollector {
   private quotas: QuotaFetchResult | null = null;
+  private primaryQuotas: QuotaFetchResult | null = null;
+  private extraQuotas: SubscriptionCard[] = [];
   private tokens: TokenAggregationResult | null = null;
   private quotasFailed = false;
   private tokensFailed = false;
@@ -190,11 +195,46 @@ export class UsageCollector {
     const saved = await readJsonFile<StoredSnapshot>(this.deps.snapshotFile);
     if (saved && saved.version === 1) {
       this.quotas = saved.quotas;
+      this.primaryQuotas =
+        saved.primaryQuotas ??
+        (saved.quotas
+          ? {
+              observedAt: saved.quotas.observedAt,
+              via: saved.quotas.via,
+              cards: saved.quotas.cards.filter(
+                (c) => c.origin !== "extra-feed" && !c.id.endsWith("@extra"),
+              ),
+            }
+          : null);
+      this.extraQuotas =
+        saved.extraQuotas ??
+        (saved.quotas ? saved.quotas.cards.filter((c) => c.origin === "extra-feed") : []);
       this.tokens = saved.tokens;
       // Loaded from disk -> mark stale until a live read completes.
       if (this.quotas) this.quotasFailed = true;
       if (this.tokens) this.tokensFailed = true;
     }
+  }
+
+  remerge(): void {
+    if (!this.primaryQuotas && this.extraQuotas.length === 0 && !this.quotas) return;
+    const now = this.clock();
+    const settings = this.deps.getSettings();
+    const previousCards = this.quotas?.cards || [];
+    const basePrimary =
+      this.primaryQuotas?.cards ||
+      previousCards.filter((c) => c.origin !== "extra-feed" && !c.id.endsWith("@extra"));
+    this.quotas = {
+      observedAt: this.primaryQuotas?.observedAt || this.quotas?.observedAt || new Date(now).toISOString(),
+      via: this.primaryQuotas?.via || this.quotas?.via || "sdk",
+      cards: mergeQuotaCards(
+        basePrimary,
+        this.extraQuotas,
+        previousCards,
+        now,
+        settings.sourcePreference,
+      ),
+    };
   }
 
   start(): void {
@@ -297,6 +337,7 @@ export class UsageCollector {
         this.extraFeedError =
           extraRes.reason instanceof Error ? extraRes.reason.message : String(extraRes.reason);
       }
+      this.extraQuotas = supplementalCards;
 
       if (quotaRes.status === "fulfilled") {
         let paseoResult = quotaRes.value;
@@ -316,19 +357,35 @@ export class UsageCollector {
             // Keep first result if background refresh retry fails
           }
         }
+        this.primaryQuotas = paseoResult;
         this.quotas = {
           observedAt: paseoResult.observedAt,
           via: paseoResult.via,
-          cards: mergeQuotaCards(paseoResult.cards, supplementalCards, previousCards, now),
+          cards: mergeQuotaCards(
+            paseoResult.cards,
+            supplementalCards,
+            previousCards,
+            now,
+            settings.sourcePreference,
+          ),
         };
         this.quotasFailed = false;
       } else {
         this.quotasFailed = true;
         if (supplementalCards.length > 0 || previousCards.length > 0) {
+          const fallbackPrimary =
+            this.primaryQuotas?.cards ||
+            previousCards.filter((c) => c.origin !== "extra-feed" && !c.id.endsWith("@extra"));
           this.quotas = {
             observedAt: this.quotas?.observedAt || new Date(now).toISOString(),
             via: this.quotas?.via || "sdk",
-            cards: mergeQuotaCards(previousCards, supplementalCards, previousCards, now),
+            cards: mergeQuotaCards(
+              fallbackPrimary,
+              supplementalCards,
+              previousCards,
+              now,
+              settings.sourcePreference,
+            ),
           };
         }
       }
@@ -344,6 +401,8 @@ export class UsageCollector {
       await writeAtomicJson(this.deps.snapshotFile, {
         version: 1,
         quotas: this.quotas,
+        primaryQuotas: this.primaryQuotas,
+        extraQuotas: this.extraQuotas,
         tokens: this.tokens,
       } satisfies StoredSnapshot).catch(() => {});
 

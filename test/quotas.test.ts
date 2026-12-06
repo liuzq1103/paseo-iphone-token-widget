@@ -416,3 +416,65 @@ test("normalizes multi-vendor Paseo UsageSource plugins (Chinese windows, multi-
     ],
   );
 });
+
+test("mergeQuotaCards disambiguates primary label and honors per-card sourcePreference (auto/paseo/extra-feed/both)", () => {
+  const nowMs = Date.parse("2026-12-06T12:00:00.000Z");
+  const primary = normalizeCliUsageReports(
+    [
+      {
+        id: "codex:1",
+        sourceId: "codex",
+        sourceLabel: "Codex",
+        account: { label: "first@example.com" },
+        report: { status: "available", windows: [{ id: "5h", label: "5h", remainingPct: 48 }] },
+      },
+    ],
+    nowMs,
+  ).cards;
+
+  const extras = normalizeExternalQuotaFeed(
+    [
+      {
+        provider: "codex",
+        name: "ChatGPT",
+        plan: "plus",
+        user: "first@example.com",
+        windows: [{ name: "5 hours", remaining: 72 }],
+      },
+      {
+        provider: "codex",
+        name: "ChatGPT",
+        plan: "plus",
+        user: "second@example.com",
+        windows: [{ name: "5 hours", remaining: 95 }],
+      },
+    ],
+    nowMs,
+  );
+
+  // auto: Paseo healthy wins on codex, labels disambiguated across two Codex accounts
+  const autoMerged = mergeQuotaCards(primary, extras, [], nowMs, {});
+  const autoById = new Map(autoMerged.map((c) => [c.id, c]));
+  assert.equal(autoById.get("codex")?.origin, "paseo");
+  assert.equal(autoById.get("codex")?.label, "Codex · first");
+  assert.deepEqual(autoById.get("codex")?.availableOrigins, ["paseo", "extra-feed"]);
+  assert.equal(autoById.get("codex")?.duplicateKey, "codex");
+  assert.equal(autoById.get("codex")?.windows[0].remainingPercent, 48);
+  assert.equal(autoById.get("codex@second")?.windows[0].remainingPercent, 95);
+
+  // extra-feed: switches codex card data to external feed while preserving stable id "codex"
+  const extraMerged = mergeQuotaCards(primary, extras, [], nowMs, { codex: "extra-feed" });
+  const extraById = new Map(extraMerged.map((c) => [c.id, c]));
+  assert.equal(extraById.get("codex")?.origin, "extra-feed");
+  assert.equal(extraById.get("codex")?.label, "ChatGPT · first");
+  assert.equal(extraById.get("codex")?.windows[0].remainingPercent, 72);
+
+  // both: keeps Paseo "codex" AND adds external duplicate as "codex@extra"
+  const bothMerged = mergeQuotaCards(primary, extras, [], nowMs, { codex: "both" });
+  const bothById = new Map(bothMerged.map((c) => [c.id, c]));
+  assert.equal(bothById.get("codex")?.origin, "paseo");
+  assert.equal(bothById.get("codex")?.windows[0].remainingPercent, 48);
+  assert.equal(bothById.get("codex@extra")?.origin, "extra-feed");
+  assert.equal(bothById.get("codex@extra")?.windows[0].remainingPercent, 72);
+  assert.equal(bothById.get("codex@second")?.origin, "extra-feed");
+});

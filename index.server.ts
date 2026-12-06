@@ -154,6 +154,11 @@ export default function contribute(server: PluginServerContext) {
     collector.reschedule();
     cloudPusher.reschedule();
     void httpController.syncBinding();
+    const prefChanged =
+      JSON.stringify(prev.sourcePreference) !== JSON.stringify(next.values.sourcePreference);
+    if (prefChanged) {
+      collector.remerge();
+    }
     const extraChanged = prev.extraQuotaUrl !== next.values.extraQuotaUrl;
     if (extraChanged) {
       void collector.refresh(false);
@@ -275,8 +280,26 @@ export default function contribute(server: PluginServerContext) {
     return fn();
   };
 
+  const syncLatestSettings = async () => {
+    try {
+      const latest = await settingsHandle.read();
+      if (latest.status === "ready") {
+        const prefChanged =
+          JSON.stringify(activeSettings.sourcePreference) !==
+          JSON.stringify(latest.values.sourcePreference);
+        activeSettings = latest.values;
+        if (prefChanged) {
+          collector.remerge();
+        }
+      }
+    } catch {
+      // Keep activeSettings fallback on read failure
+    }
+  };
+
   server.handle(getStatusRpc, (_input, ctx) =>
     withPaseo(ctx, async () => {
+      await syncLatestSettings();
       await collector.ensureFresh();
       return buildStatusPayload();
     }),
@@ -284,6 +307,7 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(refreshDataRpc, ({ forceQuotas }, ctx) =>
     withPaseo(ctx, async () => {
+      await syncLatestSettings();
       await refreshTailnet();
       await collector.refresh(Boolean(forceQuotas));
       return buildStatusPayload();
@@ -367,14 +391,7 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(testConnectionRpc, ({ target }, ctx) =>
     withPaseo(ctx, async () => {
-      try {
-        const latest = await settingsHandle.read();
-        if (latest.status === "ready") {
-          activeSettings = latest.values;
-        }
-      } catch {
-        // Use in-memory activeSettings if read fails
-      }
+      await syncLatestSettings();
       if (target === "cloud-push") {
         await collector.refresh(false);
         return cloudPusher.push(true);
@@ -431,7 +448,7 @@ export default function contribute(server: PluginServerContext) {
           return {
             ok: true,
             latencyMs: Date.now() - startedAt,
-            detail: `${probeUrl} -> ${json.service || "ok"} (v${json.version || "1.2.0"})`,
+            detail: `${probeUrl} -> ${json.service || "ok"} (v${json.version || "1.3.0"})`,
           };
         } finally {
           clearTimeout(timer);

@@ -16,7 +16,7 @@ Instead of adding another heavy in-app chart dashboard inside Paseo, this plugin
   - **Small Widget Picker, Direction & Custom Names**: Pick the small widget's target card (`auto` or a specific subscription), toggle `remaining` vs. `used` percent globally, set custom display labels inline, and pick refresh frequency (`smart`, `1m`, `2m`, `5m`).
 - **Native Paseo Quotas + Multi-Vendor UsageSource Compatibility + Fault Tolerance**:
   - Reads Paseo native usage (`paseo.providers.listUsage()` + `paseo usage ls --refresh --json` for force-refreshes) and strips `@domain` emails.
-  - Seamlessly normalizes multi-vendor Paseo UsageSource plugins (such as [`kogekiplay/paseo-magpie`](https://github.com/kogekiplay/paseo-magpie), including Chinese periods `5 小时`/`每周`, per-account cards, and aggregate `总额度` cards) and automatically rescues failing built-in cards for matching accounts.
+  - Seamlessly normalizes multi-vendor Paseo UsageSource plugins (such as [`kogekiplay/paseo-magpie`](https://github.com/kogekiplay/paseo-magpie), including Chinese periods `5 小时`/`每周`, per-account cards, and aggregate `总额度` cards), and lets you choose per duplicate card between `Auto`, `Paseo`, `External`, or `Both`.
   - Per-card last-good preservation ensures a transient `fetch failed` error on one provider marks that card stale instead of blanking out existing quota windows.
 - **Optional Read-Only External Quota JSON Feed (Opt-In, Disabled by Default)**:
   - Configure an optional local or HTTPS read-only JSON quota feed URL (or API index path exposing a same-origin `/quotas` route; use `http://127.0.0.1:<port>/...` on the local host or supply a Bearer token for non-loopback gateways) under **Plugin Settings** to include forwarded accounts. This plugin never stores upstream LLM provider API keys.
@@ -34,7 +34,7 @@ If you run a local proxy (e.g., `HTTP_PROXY=http://127.0.0.1:7890`) on Windows, 
 Install directly from GitHub:
 
 ```bash
-paseo plugin add git:liuzq1103/paseo-iphone-token-widget --ref v1.2.0
+paseo plugin add git:liuzq1103/paseo-iphone-token-widget --ref v1.3.0
 ```
 
 Or install from a local checkout:

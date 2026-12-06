@@ -210,3 +210,91 @@ test("UsageCollector merges external quota feed, auto-retries error once, and ke
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("UsageCollector.remerge switches duplicate source preference immediately without refetching", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "paseo-collector-remerge-"));
+  try {
+    let settings = WidgetSettingsSchema.parse({
+      extraQuotaUrl: "http://127.0.0.1:3425/v1",
+      sourcePreference: {},
+    });
+    let quotaCalls = 0;
+    const collector = new UsageCollector({
+      snapshotFile: path.join(dir, "snapshot.json"),
+      tokenCacheFile: path.join(dir, "token-cache.json"),
+      getPaseoApi: () => null,
+      getSettings: () => settings,
+      fetchQuotas: async (_api, ts) => {
+        quotaCalls += 1;
+        return {
+          observedAt: new Date(ts).toISOString(),
+          via: "sdk",
+          cards: [card("codex", "codex", "Codex", "alice")],
+        };
+      },
+      fetchExtraFeed: async (_url, _tok, ts) =>
+        normalizeExternalQuotaFeed(
+          {
+            data: [
+              {
+                provider: "codex",
+                name: "ChatGPT",
+                plan: "plus",
+                user: "alice@example.com",
+                windows: [{ name: "5 hours", remaining: 62 }],
+              },
+            ],
+          },
+          ts,
+        ),
+      scanTokens: async (_cache, ts) => ({
+        observedAt: new Date(ts).toISOString(),
+        timezone: "UTC",
+        todayDay: "2026-12-06",
+        today: {
+          requests: 0,
+          errors: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+          totalTokens: 0,
+          cacheHitPercent: null,
+        },
+        week: {
+          requests: 0,
+          errors: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+          totalTokens: 0,
+          cacheHitPercent: null,
+        },
+        todayByProvider: {},
+        trend: [],
+        rankings: { models: [], providers: [], agents: [] },
+        scannedFiles: 0,
+      }),
+    });
+
+    await collector.refresh(false);
+    assert.equal(quotaCalls, 1);
+    assert.equal(collector.projectOverview().subscriptions.find((c) => c.id === "codex")?.windows[0].remainingPercent, 80);
+
+    settings = { ...settings, sourcePreference: { codex: "extra-feed" } };
+    collector.remerge();
+    assert.equal(quotaCalls, 1);
+    assert.equal(collector.projectOverview().subscriptions.find((c) => c.id === "codex")?.windows[0].remainingPercent, 62);
+
+    settings = { ...settings, sourcePreference: { codex: "both" } };
+    collector.remerge();
+    assert.equal(quotaCalls, 1);
+    assert.equal(collector.projectOverview().subscriptions.find((c) => c.id === "codex")?.windows[0].remainingPercent, 80);
+    assert.equal(collector.projectOverview().subscriptions.find((c) => c.id === "codex@extra")?.windows[0].remainingPercent, 62);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

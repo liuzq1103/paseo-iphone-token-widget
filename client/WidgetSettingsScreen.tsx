@@ -12,10 +12,10 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { getStatusRpc, setSecretsRpc, testConnectionRpc } from "../shared/rpc";
-import { widgetSettings } from "../shared/settings";
+import { widgetSettings, type WidgetSettings } from "../shared/settings";
 
 export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
   const toast = useToast();
@@ -38,6 +38,16 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
   const [extraTokenDraft, setExtraTokenDraft] = useState<string>("");
   const [formEpoch, setFormEpoch] = useState<number>(0);
   const [secretEpoch, setSecretEpoch] = useState<number>(0);
+
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const revWaitersRef = useRef<Array<() => void>>([]);
+  const settingsRevision = settings.status === "ready" ? settings.revision : "";
+
+  useEffect(() => {
+    const waiters = revWaitersRef.current.splice(0);
+    for (const resolve of waiters) resolve();
+  }, [settingsRevision]);
 
   const secretMutation = useMutation({
     mutationFn: saveSecrets,
@@ -92,29 +102,58 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
   const effectivePort = (portDraft ?? String(values.directPort)).trim();
   const effectiveExtraUrl = (extraUrlDraft ?? values.extraQuotaUrl).trim();
 
-  async function patchAndSave(patch: Partial<typeof values>, successMessage = "已保存设置"): Promise<boolean> {
-    if (settings.status !== "ready") return false;
-    const ok = await settings.save({ ...settings.values, ...patch }, settings.revision);
+  const waitRevisionAdvance = (prevRev: string): Promise<void> =>
+    new Promise<void>((resolve) => {
+      if (settingsRef.current.status === "ready" && settingsRef.current.revision !== prevRev) {
+        resolve();
+        return;
+      }
+      const timer = setTimeout(resolve, 600);
+      revWaitersRef.current.push(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+
+  async function saveWithRetry(
+    updater: (prev: WidgetSettings) => WidgetSettings,
+  ): Promise<boolean> {
+    let snap = settingsRef.current;
+    if (snap.status !== "ready") return false;
+    const prevRev = snap.revision;
+    let ok = await snap.save(updater(snap.values), prevRev);
+    if (!ok) {
+      await snap.reload();
+      await waitRevisionAdvance(prevRev);
+      snap = settingsRef.current;
+      if (snap.status === "ready") {
+        const retryRev = snap.revision;
+        ok = await snap.save(updater(snap.values), retryRev);
+        if (ok) await waitRevisionAdvance(retryRev);
+      }
+    } else {
+      await waitRevisionAdvance(prevRev);
+    }
+    return ok;
+  }
+
+  async function patchAndSave(patch: Partial<WidgetSettings>, successMessage = "已保存设置"): Promise<boolean> {
+    const ok = await saveWithRetry((prev) => ({ ...prev, ...patch }));
     if (ok) {
       toast.show(successMessage, { variant: "success" });
       void queryClient.invalidateQueries({ queryKey: ["widget-status", host.id] });
       return true;
     }
-    if (settings.saveError) {
-      toast.error(settings.saveError);
-    }
+    toast.error(settingsRef.current.saveError || "保存设置失败，请重试");
     return false;
   }
 
   async function handleSaveAndTestExtraFeed() {
     if (settings.status !== "ready") return;
     if (effectiveExtraUrl !== values.extraQuotaUrl) {
-      const ok = await settings.save(
-        { ...settings.values, extraQuotaUrl: effectiveExtraUrl },
-        settings.revision,
-      );
+      const ok = await saveWithRetry((prev) => ({ ...prev, extraQuotaUrl: effectiveExtraUrl }));
       if (!ok) {
-        if (settings.saveError) toast.error(settings.saveError);
+        toast.error(settingsRef.current.saveError || "保存外部配额源 URL 失败，请重试");
         return;
       }
       setExtraUrlDraft(null);
@@ -143,8 +182,8 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
       setFormEpoch((n) => n + 1);
       toast.show("已恢复默认设置", { variant: "success" });
       void queryClient.invalidateQueries({ queryKey: ["widget-status", host.id] });
-    } else if (settings.saveError) {
-      toast.error(settings.saveError);
+    } else {
+      toast.error(settingsRef.current.saveError || "重置设置失败，请重试");
     }
   }
 
@@ -161,7 +200,7 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
           <SettingsInput
             key={`port-${formEpoch}`}
             label="直连 HTTP 端口"
-            hint="默认 8792，范围 1024-65535；连接模式、局域网网卡、刷新频率与小组件显示卡片请在插件主页面直接调整。"
+            hint="默认 8792（1024-65535）；连接模式、显示卡片与配对均在插件主页配置。"
             initialValue={portDraft ?? String(values.directPort)}
             onChangeText={setPortDraft}
             placeholder="8792"
@@ -182,7 +221,7 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
           />
           <SettingsAction
             label="恢复默认设置"
-            hint="重置连接模式、端口、显示订阅与自定义名称（不删除已配对设备和密文凭据）"
+            hint="重置连接模式、端口、显示订阅与自定义名称（不删除已配对设备与密文凭据）"
             actionLabel="重置"
             onPress={() => void handleResetAll()}
           />
@@ -198,8 +237,8 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
                 label="GitHub Token（仅需 gist 权限）"
                 hint={
                   cloud?.hasPushToken
-                    ? "当前已保存；Gist ID、推送间隔与未列出链接说明请在插件主页面「云端快照」下配置。"
-                    : "当前未设置；GitHub Secret Gist 为未列出（unlisted）链接，知道链接即可读取脱敏 JSON，请在主页面开启推送。"
+                    ? "当前已保存；Gist ID 与推送开关请在插件主页「云端」下配置。"
+                    : "GitHub Secret Gist 为未列出（unlisted）链接，知道链接即可读取脱敏 JSON。"
                 }
                 initialValue=""
                 secureTextEntry
@@ -234,11 +273,7 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
               <SettingsInput
                 key={`wh-push-${secretEpoch}`}
                 label="Webhook Push Bearer Token（可选）"
-                hint={
-                  cloud?.hasPushToken
-                    ? "当前已保存；Webhook 地址与 Push 方法请在插件主页面「云端快照」下配置。"
-                    : "未设置（输入框留空点击清除可移除已保存令牌）"
-                }
+                hint={cloud?.hasPushToken ? "当前已保存" : "未设置"}
                 initialValue=""
                 secureTextEntry
                 onChangeText={setPushTokenDraft}
@@ -292,7 +327,7 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
           <SettingsInput
             key={`extra-url-${formEpoch}`}
             label="外部配额 JSON 源 URL"
-            hint="可选，读取本机路由网关或可信 HTTPS 服务导出的只读配额 JSON（支持直接填配额列表接口，或填含 apis 目录的 /v1 根路径）。本机服务请优先填 http://127.0.0.1:<端口>/...；若填 Tailscale/局域网 IP 遇 401 请同时填写下方 Bearer Token；留空即禁用。"
+            hint="本机网关请优先填 http://127.0.0.1:<端口>/v1（支持自动发现同源 /quotas 接口）；非本机地址遇 401 请填写 Bearer Token，留空即禁用。"
             initialValue={extraUrlDraft ?? values.extraQuotaUrl}
             onChangeText={setExtraUrlDraft}
             placeholder="http://127.0.0.1:3425/v1"
@@ -300,7 +335,7 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
           <SettingsInput
             key={`extra-tok-${secretEpoch}`}
             label="外部配额源 Bearer Token（可选）"
-            hint={extra?.hasExtraFeedToken ? "当前已保存（输入新值会在点击「保存并测试」时覆盖）" : "本机或无鉴权接口无需填写"}
+            hint={extra?.hasExtraFeedToken ? "当前已保存（填新值点「保存并测试」可覆盖）" : "本机或无鉴权接口无需填写"}
             initialValue=""
             secureTextEntry
             onChangeText={setExtraTokenDraft}

@@ -3,7 +3,7 @@ import { execCommand } from "@getpaseo/plugin/server";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import type { CardOrigin, QuotaWindow, SubscriptionCard, UsageTone } from "../shared/types";
+import type { CardOrigin, QuotaWindow, SourcePreference, SubscriptionCard, UsageTone } from "../shared/types";
 import { checkQuotaFeedUrl, isLoopbackIPv4, plainHost } from "./network";
 
 const ProviderUsageWindowSchema = z.object({
@@ -761,6 +761,7 @@ export function mergeQuotaCards(
   extras: SubscriptionCard[],
   previous: SubscriptionCard[],
   nowMs = Date.now(),
+  sourcePreference: Record<string, SourcePreference> = {},
 ): SubscriptionCard[] {
   const primaryFamilyCount = new Map<string, number>();
   for (const card of primary) {
@@ -772,6 +773,7 @@ export function mergeQuotaCards(
   }
 
   const usedExtras = new Set<number>();
+  const keptDuplicateExtras: Array<{ baseCardId: string; extra: SubscriptionCard; dupKey: string }> = [];
   const merged: SubscriptionCard[] = primary.map((pCard) => ({ ...pCard, origin: pCard.origin || "paseo" }));
 
   for (let pIdx = 0; pIdx < merged.length; pIdx++) {
@@ -796,19 +798,62 @@ export function mergeQuotaCards(
     if (matchIdx >= 0) {
       usedExtras.add(matchIdx);
       const extra = extras[matchIdx];
+      const dupKey = pCard.id;
+      const availableOrigins: CardOrigin[] = ["paseo", "extra-feed"];
+      const pref = sourcePreference[dupKey] || sourcePreference[pCard.provider] || "auto";
       const pHealthy = pCard.status === "available" && pCard.windows.length > 0;
       const eHealthy = extra.status === "available" && extra.windows.length > 0;
-      if (!pHealthy && eHealthy) {
+
+      if (pref === "extra-feed") {
         merged[pIdx] = {
           ...pCard,
-          status: "available",
-          error: null,
-          stale: false,
+          vendor: extra.vendor || pCard.vendor,
+          label: extra.label || pCard.label,
+          account: extra.account || pCard.account,
+          plan: extra.plan || pCard.plan,
+          status: extra.status,
+          error: extra.error ?? null,
+          stale: extra.stale,
           origin: extra.origin || "extra-feed",
-          plan: pCard.plan || extra.plan,
+          availableOrigins,
+          duplicateKey: dupKey,
           updatedAt: extra.updatedAt || pCard.updatedAt,
           windows: extra.windows,
         };
+      } else if (pref === "both") {
+        merged[pIdx] = {
+          ...pCard,
+          availableOrigins,
+          duplicateKey: dupKey,
+        };
+        keptDuplicateExtras.push({ baseCardId: pCard.id, extra, dupKey });
+      } else if (pref === "paseo") {
+        merged[pIdx] = {
+          ...pCard,
+          origin: pCard.origin || "paseo",
+          availableOrigins,
+          duplicateKey: dupKey,
+        };
+      } else {
+        merged[pIdx] =
+          !pHealthy && eHealthy
+            ? {
+                ...pCard,
+                status: "available",
+                error: null,
+                stale: false,
+                origin: extra.origin || "extra-feed",
+                availableOrigins,
+                duplicateKey: dupKey,
+                plan: pCard.plan || extra.plan,
+                updatedAt: extra.updatedAt || pCard.updatedAt,
+                windows: extra.windows,
+              }
+            : {
+                ...pCard,
+                availableOrigins,
+                duplicateKey: dupKey,
+              };
       }
     }
   }
@@ -848,6 +893,44 @@ export function mergeQuotaCards(
       origin: eCard.origin || "extra-feed",
     });
   });
+
+  for (const item of keptDuplicateExtras) {
+    const baseId = `${item.baseCardId}@extra`;
+    let id = baseId;
+    let suffix = 2;
+    while (seenIds.has(id)) {
+      id = `${baseId}-${suffix}`;
+      suffix += 1;
+    }
+    seenIds.add(id);
+
+    const eCard = item.extra;
+    const label =
+      eCard.account && !(eCard.label || "").includes(eCard.account)
+        ? `${eCard.vendor} · ${eCard.account}`
+        : eCard.label || eCard.vendor;
+
+    merged.push({
+      ...eCard,
+      id,
+      label,
+      origin: eCard.origin || "extra-feed",
+      availableOrigins: ["paseo", "extra-feed"],
+      duplicateKey: item.dupKey,
+    });
+  }
+
+  // Disambiguate base labels when multiple accounts in the same family exist (keeping IDs stable)
+  const finalFamilyCounts = new Map<string, number>();
+  for (const card of merged) {
+    finalFamilyCounts.set(card.provider, (finalFamilyCounts.get(card.provider) || 0) + 1);
+  }
+  for (let i = 0; i < merged.length; i++) {
+    const card = merged[i];
+    if ((finalFamilyCounts.get(card.provider) || 0) > 1 && card.account && !card.label.includes(card.account)) {
+      merged[i] = { ...card, label: `${card.vendor} · ${card.account}` };
+    }
+  }
 
   // Preserve last-known good windows per card if current read failed or returned empty
   const restored = merged.map((card) => {

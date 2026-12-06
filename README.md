@@ -14,8 +14,8 @@
   - **小号组件控制与数字方向**：电脑端直接点击选择小号组件默认卡片（或选「跟着第一个有数的」），一键切换全尺寸小组件显示「剩余 %」或「已用 %」。
   - **自定义别名与更新节奏**：行内输入框随时修改卡片在手机上的显示名称；一键切换「智能更新 / 每 1 / 2 / 5 分钟」刷新频率，并自动同步触发云端快照推送。
 - **Paseo 原生配额源 + 多供应商聚合插件兼容 + 异常容错**：
-  - 优先读取 Paseo 守护进程配额，点「刷新订阅 / 刷新数据」强制调用 `paseo usage ls --refresh --json` 重新向各厂商拉取。
-  - 原生兼容 [`kogekiplay/paseo-magpie`](https://github.com/kogekiplay/paseo-magpie) 等多供应商 Paseo UsageSource 插件输出的中文时段（`5 小时` / `7 天` / `每周`）与多账号 / 聚合卡（如 `Zhipu GLM`、`ChatGPT · alice`、`ChatGPT · 总额度`），并能自动用健康的多供应商账号救回失败的内置卡片。
+  - 优先读取 Paseo 守护进程配额，点右上角「刷新」强制调用 `paseo usage ls --refresh --json` 重新向各厂商拉取。
+  - 原生兼容 [`kogekiplay/paseo-magpie`](https://github.com/kogekiplay/paseo-magpie) 等多供应商 Paseo UsageSource 插件输出的中文时段（`5 小时` / `7 天` / `每周`）与多账号 / 聚合卡（如 `Zhipu GLM`、`ChatGPT · alice`、`ChatGPT · 总额度`），并支持对 Paseo 与外部源重复出现的同账号卡片单独切换「自动 / Paseo / 外部源 / 都保留」。
   - 当某个订阅临时报错（例如 `fetch failed`）时，自动保留该卡片最近一次有效的配额窗口并标灰「上次缓存」，避免手机桌面突然变白。
 - **可选外部只读配额 JSON 源（默认关闭）**：
   - 如暂未安装多供应商 Paseo UsageSource 插件，也可在「插件设置 → 外部配额 JSON 源」填入只读配额接口或含 `/quotas` 目录的本地 API 根路径（本机优先使用 `http://127.0.0.1:<端口>/v1`，若填非本机 IP 遇 401 可填写 Bearer Token）。本插件不存储任何上游厂商的私密 API Key。
@@ -41,7 +41,7 @@
 通过 Git 安装指定版本（推荐）：
 
 ```bash
-paseo plugin add git:liuzq1103/paseo-iphone-token-widget --ref v1.2.0
+paseo plugin add git:liuzq1103/paseo-iphone-token-widget --ref v1.3.0
 ```
 
 或在本地开发调试时直接安装工作区目录：

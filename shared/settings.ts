@@ -1,6 +1,12 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
-import { CloudProviderSchema, ConnectionModeSchema, RefreshStrategySchema, WidgetModeSchema } from "./types";
+import {
+  CloudProviderSchema,
+  ConnectionModeSchema,
+  RefreshStrategySchema,
+  SourcePreferenceSchema,
+  WidgetModeSchema,
+} from "./types";
 
 export const DEFAULT_DIRECT_PORT = 8792;
 export const DEFAULT_GIST_FILENAME = "paseo-usage-snapshot.json";
@@ -17,6 +23,7 @@ export const WidgetSettingsSchema = z.object({
   subscriptionHidden: z.array(z.string()).default([]),
   subscriptionOrder: z.array(z.string()).default([]),
   names: z.record(z.string(), z.string()).default({}),
+  sourcePreference: z.record(z.string(), SourcePreferenceSchema).default({}),
   cloudEnabled: z.boolean().default(false),
   cloudProvider: CloudProviderSchema.default("github-gist"),
   gistId: z.string().default(""),
