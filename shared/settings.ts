@@ -3,6 +3,8 @@ import { z } from "zod";
 import {
   CloudProviderSchema,
   ConnectionModeSchema,
+  ExternalQuotaFeedConfigSchema,
+  type ExternalQuotaFeedConfig,
   LanguagePreferenceSchema,
   RefreshStrategySchema,
   SourcePreferenceSchema,
@@ -35,9 +37,23 @@ export const WidgetSettingsSchema = z.object({
   webhookMethod: z.enum(["POST", "PUT"]).default("POST"),
   cloudPushIntervalSec: z.number().int().min(60).max(3600).default(180),
   extraQuotaUrl: z.string().default(""),
+  extraQuotaFeeds: z.array(ExternalQuotaFeedConfigSchema).default([]),
 });
 
 export type WidgetSettings = z.infer<typeof WidgetSettingsSchema>;
+
+export function resolveEffectiveExtraFeeds(
+  settings: Pick<WidgetSettings, "extraQuotaFeeds" | "extraQuotaUrl">,
+): ExternalQuotaFeedConfig[] {
+  if (settings.extraQuotaFeeds.length > 0) {
+    return settings.extraQuotaFeeds;
+  }
+  const legacyUrl = settings.extraQuotaUrl.trim();
+  if (legacyUrl) {
+    return [{ id: "legacy", name: "", url: legacyUrl, enabled: true }];
+  }
+  return [];
+}
 
 export const widgetSettings = defineSettings({
   id: "widget",

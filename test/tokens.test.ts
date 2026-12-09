@@ -207,6 +207,11 @@ test("parsePiJsonlFile and scanLocalTokens aggregate trend and rankings across a
     assert.equal(summary.todayDay, "2026-12-06");
     assert.equal(summary.today.totalTokens, 250);
     assert.equal(summary.week.totalTokens, 750);
+    assert.equal(summary.weekByProvider?.claude.totalTokens, 250);
+    assert.equal(summary.weekByProvider?.antigravity.totalTokens, 500);
+    assert.equal(summary.activityByProvider?.claude.lastActiveAt, "2026-12-06T10:00:00.000Z");
+    assert.equal(summary.activityByProvider?.claude.lastModel, "claude-opus-4-1");
+    assert.equal(summary.activityByProvider?.antigravity.lastModel, "gemini-2.5-pro");
     assert.equal(summary.trend.length, 7);
     assert.equal(summary.rankings.models[0].id, "gemini-2.5-pro");
     assert.equal(summary.rankings.models[0].totalTokens, 500);

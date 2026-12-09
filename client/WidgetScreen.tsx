@@ -22,6 +22,7 @@ import {
   rotatePairingRpc,
   testConnectionRpc,
 } from "../shared/rpc";
+import { applyOrderIds, computeDragTargetIndex, type DragItemLayout } from "../shared/drag";
 import { widgetSettings, type WidgetSettings } from "../shared/settings";
 import type {
   CloudProvider,
@@ -109,9 +110,29 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
   const [editingNameId, setEditingNameId] = useState<string | null>(null);
   const [editingNameText, setEditingNameText] = useState<string>("");
   const [showInstallGuide, setShowInstallGuide] = useState<boolean>(false);
+  const [optimisticOrder, setOptimisticOrder] = useState<string[] | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
+  const [dragDy, setDragDy] = useState<number>(0);
   const [dragHoverIndex, setDragHoverIndex] = useState<number | null>(null);
-  const rowHeightsRef = useRef<Record<string, number>>({});
+  const cardLayoutsRef = useRef<Record<string, DragItemLayout>>({});
+  const respondersRef = useRef<Map<string, ReturnType<typeof PanResponder.create>>>(new Map());
+  const dragStateRef = useRef<{
+    cards: SubscriptionCard[];
+    activeId: string | null;
+    fromIndex: number;
+    hoverIndex: number;
+    startPageY: number;
+    draggedHeight: number;
+    onReorder: (from: number, to: number) => void;
+  }>({
+    cards: [],
+    activeId: null,
+    fromIndex: -1,
+    hoverIndex: -1,
+    startPageY: NaN,
+    draggedHeight: 120,
+    onReorder: () => {},
+  });
 
   // Serialized settings save queue + reload-on-conflict retry so edits across screens never get dropped
   const settingsRef = useRef(settings);
@@ -408,44 +429,48 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
           backgroundColor: theme.colors.surface1,
           borderWidth: 1,
           borderColor: theme.colors.border,
-          borderRadius: 12,
-          padding: 14,
+          borderRadius: 11,
+          padding: 11,
+          gap: 8,
+        },
+        cardsList: {
           gap: 10,
         },
         subCardDragging: {
           borderColor: theme.colors.accent,
-        },
-        subCardDropTarget: {
-          borderColor: theme.colors.statusWarning,
+          zIndex: 50,
+          elevation: 6,
+          opacity: 0.96,
         },
         subTopRow: {
           flexDirection: "row",
           justifyContent: "space-between",
           alignItems: "center",
-          gap: 10,
+          gap: 8,
         },
         subTitleRow: {
           flexDirection: "row",
           alignItems: "center",
-          gap: 8,
+          flexWrap: "wrap",
+          gap: 6,
           flex: 1,
           minWidth: 0,
         },
         subRightRow: {
           flexDirection: "row",
           alignItems: "center",
-          gap: 6,
+          gap: 5,
           flexShrink: 0,
         },
         pctText: {
-          fontSize: 18,
+          fontSize: 16,
           fontWeight: "700",
           fontVariant: ["tabular-nums"],
           marginRight: 2,
         },
         checkboxBox: {
-          width: 20,
-          height: 20,
+          width: 18,
+          height: 18,
           borderRadius: 5,
           borderWidth: 1,
           borderColor: theme.colors.border,
@@ -458,10 +483,54 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
           borderColor: theme.colors.accent,
         },
         gripHandle: {
-          paddingHorizontal: 4,
-          paddingVertical: 4,
+          paddingHorizontal: 5,
+          paddingVertical: 5,
           borderRadius: 6,
           backgroundColor: theme.colors.surface2,
+          cursor: "pointer",
+        },
+        activeBadge: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+          borderWidth: 1,
+          borderColor: theme.colors.statusSuccess,
+          backgroundColor: theme.colors.surface2,
+          borderRadius: 999,
+          paddingHorizontal: 7,
+          paddingVertical: 2,
+        },
+        activeDot: {
+          width: 6,
+          height: 6,
+          borderRadius: 3,
+          backgroundColor: theme.colors.statusSuccess,
+        },
+        windowsGrid: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          gap: 8,
+        },
+        windowTile: {
+          backgroundColor: theme.colors.surface2,
+          borderRadius: 8,
+          paddingHorizontal: 10,
+          paddingVertical: 7,
+          gap: 4,
+        },
+        windowTileHalf: {
+          flexBasis: "48%",
+          flexGrow: 1,
+          minWidth: 190,
+        },
+        windowTileFull: {
+          width: "100%",
+        },
+        windowBarTrack: {
+          height: 5,
+          backgroundColor: theme.colors.surface0,
+          borderRadius: 3,
+          overflow: "hidden",
         },
         tagChip: {
           backgroundColor: theme.colors.surface2,
@@ -670,8 +739,31 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
   const customNames = readyValues?.names || data?.overview.display.names || {};
   const sourcePrefs = readyValues?.sourcePreference || {};
 
-  const allCards = data?.allSubscriptions || [];
+  const serverCards = data?.allSubscriptions || [];
+  const serverIdsKey = serverCards.map((c) => c.id).join(",");
+
+  useEffect(() => {
+    if (!optimisticOrder) return;
+    if (optimisticOrder.join(",") === serverIdsKey) {
+      setOptimisticOrder(null);
+    }
+  }, [serverIdsKey, optimisticOrder]);
+
+  const allCards = useMemo(
+    () => applyOrderIds(serverCards, optimisticOrder),
+    [serverCards, optimisticOrder],
+  );
   const shownIdSet = new Set(data?.shownIds || []);
+
+  const formatRecentAgo = (iso: string | null | undefined): string => {
+    if (!iso) return "";
+    const ms = Date.parse(iso);
+    if (!Number.isFinite(ms)) return "";
+    const mins = Math.max(0, Math.floor((Date.now() - ms) / 60_000));
+    if (mins < 2) return t("cards.agoJustNow");
+    if (mins < 60) return t("cards.agoMins", { m: mins });
+    return t("cards.agoHours", { h: Math.floor(mins / 60) });
+  };
 
   const isCardShown = (card: SubscriptionCard): boolean => {
     if (readyValues) {
@@ -843,8 +935,9 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
     const [moved] = reordered.splice(fromIndex, 1);
     reordered.splice(toIndex, 0, moved);
     const nextOrder = reordered.map((c) => c.id);
+    setOptimisticOrder(nextOrder);
 
-    await queueSettingsPatch((prev) => {
+    const ok = await queueSettingsPatch((prev) => {
       const isFollow = prev.subscriptions.includes("*");
       const hiddenSet = new Set(prev.subscriptionHidden);
       const shownOrdered = nextOrder.filter((id) => {
@@ -859,6 +952,9 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
         subscriptions: isFollow ? ["*"] : shownOrdered.length ? shownOrdered : nextOrder.slice(0, 1),
       };
     }, t("cards.toastReordered"));
+    if (!ok) {
+      setOptimisticOrder(null);
+    }
   }
 
   function startEditingName(card: SubscriptionCard) {
@@ -903,37 +999,75 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
     }, t("cards.toastPrefChanged", { pref: toastText }));
   }
 
-  const createDragResponder = (card: SubscriptionCard, index: number) =>
-    PanResponder.create({
-      onStartShouldSetPanResponder: () => allCards.length > 1,
-      onMoveShouldSetPanResponder: (_, gs) => allCards.length > 1 && Math.abs(gs.dy) > 4,
-      onPanResponderGrant: () => {
-        setDraggingId(card.id);
-        setDragHoverIndex(index);
+  dragStateRef.current.cards = allCards;
+  dragStateRef.current.onReorder = (from: number, to: number) => {
+    void reorderCards(from, to);
+  };
+
+  const getDragResponder = (cardId: string) => {
+    let existing = respondersRef.current.get(cardId);
+    if (existing) return existing;
+
+    const finishDrag = (commit: boolean) => {
+      const ds = dragStateRef.current;
+      const from = ds.fromIndex;
+      const to = ds.hoverIndex;
+      ds.activeId = null;
+      ds.fromIndex = -1;
+      ds.hoverIndex = -1;
+      ds.startPageY = NaN;
+      setDraggingId(null);
+      setDragDy(0);
+      setDragHoverIndex(null);
+      if (commit && from >= 0 && to >= 0 && to !== from) {
+        ds.onReorder(from, to);
+      }
+    };
+
+    existing = PanResponder.create({
+      onStartShouldSetPanResponder: () => dragStateRef.current.cards.length > 1,
+      onStartShouldSetPanResponderCapture: () => dragStateRef.current.cards.length > 1,
+      onMoveShouldSetPanResponder: () => dragStateRef.current.cards.length > 1,
+      onMoveShouldSetPanResponderCapture: () => dragStateRef.current.cards.length > 1,
+      onPanResponderTerminationRequest: () => false,
+      onShouldBlockNativeResponder: () => true,
+      onPanResponderGrant: (evt) => {
+        const ds = dragStateRef.current;
+        const idx = ds.cards.findIndex((c) => c.id === cardId);
+        if (idx < 0 || ds.cards.length <= 1) return;
+        const pageY = evt?.nativeEvent?.pageY;
+        ds.activeId = cardId;
+        ds.fromIndex = idx;
+        ds.hoverIndex = idx;
+        ds.startPageY = typeof pageY === "number" && Number.isFinite(pageY) ? pageY : NaN;
+        ds.draggedHeight = cardLayoutsRef.current[cardId]?.height || 120;
+        setDraggingId(cardId);
+        setDragDy(0);
+        setDragHoverIndex(idx);
       },
-      onPanResponderMove: (_, gs) => {
-        const h = rowHeightsRef.current[card.id] || 96;
-        const deltaSteps = Math.round(gs.dy / h);
-        const target = Math.max(0, Math.min(allCards.length - 1, index + deltaSteps));
+      onPanResponderMove: (evt, gs) => {
+        const ds = dragStateRef.current;
+        if (ds.activeId !== cardId || ds.fromIndex < 0) return;
+        const pageY = evt?.nativeEvent?.pageY;
+        const dy =
+          typeof pageY === "number" && Number.isFinite(pageY) && Number.isFinite(ds.startPageY)
+            ? pageY - ds.startPageY
+            : gs.dy;
+        const orderedIds = ds.cards.map((c) => c.id);
+        const target = computeDragTargetIndex(orderedIds, cardLayoutsRef.current, ds.fromIndex, dy, 10);
+        ds.hoverIndex = target;
+        setDragDy(dy);
         setDragHoverIndex(target);
       },
-      onPanResponderRelease: (_, gs) => {
-        const h = rowHeightsRef.current[card.id] || 96;
-        const deltaSteps = Math.round(gs.dy / h);
-        const target = Math.max(0, Math.min(allCards.length - 1, index + deltaSteps));
-        setDraggingId(null);
-        setDragHoverIndex(null);
-        if (target !== index) {
-          void reorderCards(index, target);
-        }
-      },
-      onPanResponderTerminate: () => {
-        setDraggingId(null);
-        setDragHoverIndex(null);
-      },
+      onPanResponderRelease: () => finishDrag(true),
+      onPanResponderTerminate: () => finishDrag(false),
     });
 
-  const renderProgressFill = (win: QuotaWindow | undefined) => {
+    respondersRef.current.set(cardId, existing);
+    return existing;
+  };
+
+  const renderProgressFill = (win: QuotaWindow | undefined, compactBar = false) => {
     const pct = win ? (widgetMode === "used" ? win.usedPercent : win.remainingPercent) : null;
     const consumed = pct == null ? 0 : widgetMode === "used" ? pct : 100 - pct;
     const fillColor =
@@ -944,8 +1078,8 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
           : theme.colors.accent;
     const widthPct = `${Math.max(0, Math.min(100, pct ?? 0))}%` as `${number}%`;
     return (
-      <View style={styles.barTrack}>
-        <View style={{ height: 6, width: widthPct, backgroundColor: fillColor }} />
+      <View style={compactBar ? styles.windowBarTrack : styles.barTrack}>
+        <View style={{ height: compactBar ? 5 : 6, width: widthPct, backgroundColor: fillColor }} />
       </View>
     );
   };
@@ -963,7 +1097,11 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
         : t("header.directNotReady");
 
   return (
-    <ScrollView style={styles.root} contentContainerStyle={styles.container}>
+    <ScrollView
+      scrollEnabled={draggingId === null}
+      style={styles.root}
+      contentContainerStyle={styles.container}
+    >
       {/* Compact Header with Language Switcher */}
       <View style={styles.headerRow}>
         <View style={styles.titleGroup}>
@@ -1216,149 +1354,264 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
           ) : null}
 
           {allCards.length ? (
-            allCards.map((card, idx) => {
-              const primary = card.windows[0];
-              const secondary = card.windows[1];
-              const shown = isCardShown(card);
-              const pct = primary
-                ? widgetMode === "used"
-                  ? primary.usedPercent
-                  : primary.remainingPercent
-                : null;
-              const consumed = pct == null ? 0 : widgetMode === "used" ? pct : 100 - pct;
-              const pctColor =
-                consumed >= 90
-                  ? theme.colors.statusDanger
-                  : consumed >= 75
-                    ? theme.colors.statusWarning
-                    : theme.colors.foreground;
+            <View style={styles.cardsList}>
+              {allCards.map((card, idx) => {
+                const primary = card.windows[0];
+                const shown = isCardShown(card);
+                const pct = primary
+                  ? widgetMode === "used"
+                    ? primary.usedPercent
+                    : primary.remainingPercent
+                  : null;
+                const consumed = pct == null ? 0 : widgetMode === "used" ? pct : 100 - pct;
+                const pctColor =
+                  consumed >= 90
+                    ? theme.colors.statusDanger
+                    : consumed >= 75
+                      ? theme.colors.statusWarning
+                      : theme.colors.foreground;
 
-              const titleText = displayedLabel(card);
-              const savedCustom = (customNames[card.id] || "").trim();
-              const isEditingName = editingNameId === card.id;
-              const dragResponder = createDragResponder(card, idx);
-              const isDragging = draggingId === card.id;
-              const isDropTarget = dragHoverIndex === idx && draggingId !== null && !isDragging;
-              const hasDuplicateChoice = Boolean(
-                card.availableOrigins && card.availableOrigins.length > 1 && card.duplicateKey,
-              );
-              const currentPref: SourcePreference =
-                (card.duplicateKey && sourcePrefs[card.duplicateKey]) ||
-                sourcePrefs[card.provider] ||
-                "auto";
+                const titleText = displayedLabel(card);
+                const savedCustom = (customNames[card.id] || "").trim();
+                const isEditingName = editingNameId === card.id;
+                const dragResponder = getDragResponder(card.id);
+                const isDragging = draggingId === card.id;
+                const dragFrom = dragStateRef.current.fromIndex;
+                const shiftUnit = dragStateRef.current.draggedHeight + 10;
+                let siblingShift = 0;
+                if (draggingId && !isDragging && dragFrom >= 0 && dragHoverIndex !== null) {
+                  if (dragFrom < dragHoverIndex && idx > dragFrom && idx <= dragHoverIndex) {
+                    siblingShift = -shiftUnit;
+                  } else if (dragFrom > dragHoverIndex && idx < dragFrom && idx >= dragHoverIndex) {
+                    siblingShift = shiftUnit;
+                  }
+                }
 
-              return (
-                <View
-                  key={card.id}
-                  onLayout={(e) => {
-                    const h = e.nativeEvent.layout.height;
-                    if (h > 40) rowHeightsRef.current[card.id] = h + 14;
-                  }}
-                  style={[
-                    styles.subCard,
-                    !shown && { opacity: 0.5 },
-                    isDragging && styles.subCardDragging,
-                    isDropTarget && styles.subCardDropTarget,
-                  ]}
-                >
-                  <View style={styles.subTopRow}>
-                    <View style={styles.subTitleRow}>
-                      <View {...dragResponder.panHandlers} style={styles.gripHandle}>
-                        <Icon name="GripVertical" size={14} color={theme.colors.foregroundMuted} />
+                const hasDuplicateChoice = Boolean(
+                  card.availableOrigins && card.availableOrigins.length > 1 && card.duplicateKey,
+                );
+                const currentPref: SourcePreference =
+                  (card.duplicateKey && sourcePrefs[card.duplicateKey]) ||
+                  sourcePrefs[card.provider] ||
+                  "auto";
+
+                const act = card.activity;
+                const isLive = act?.state === "active";
+                const recentText =
+                  act?.state === "recent" && act.lastActiveAt
+                    ? t("cards.recentAt", { ago: formatRecentAgo(act.lastActiveAt) })
+                    : "";
+                const useHalfTiles = !layout.compact && card.windows.length > 1;
+
+                return (
+                  <View
+                    key={card.id}
+                    onLayout={(e) => {
+                      const { y, height } = e.nativeEvent.layout;
+                      if (height > 20) {
+                        cardLayoutsRef.current[card.id] = { y, height };
+                      }
+                    }}
+                    style={[
+                      styles.subCard,
+                      !shown && !isDragging && { opacity: 0.5 },
+                      isDragging
+                        ? [styles.subCardDragging, { transform: [{ translateY: dragDy }] }]
+                        : siblingShift !== 0
+                          ? { transform: [{ translateY: siblingShift }] }
+                          : null,
+                    ]}
+                  >
+                    <View style={styles.subTopRow}>
+                      <View style={styles.subTitleRow}>
+                        <View {...dragResponder.panHandlers} style={styles.gripHandle}>
+                          <Icon name="GripVertical" size={14} color={theme.colors.foregroundMuted} />
+                        </View>
+
+                        <Pressable
+                          accessibilityRole="checkbox"
+                          accessibilityState={{ checked: shown }}
+                          style={[styles.checkboxBox, shown && styles.checkboxBoxChecked]}
+                          onPress={() => void toggleCardVisibility(card)}
+                        >
+                          {shown ? (
+                            <Icon name="Check" size={11} color={theme.colors.accentForeground} />
+                          ) : null}
+                        </Pressable>
+
+                        <ProviderIcon provider={card.provider} size={16} color={theme.colors.foreground} />
+                        <Text
+                          selectable={false}
+                          numberOfLines={1}
+                          style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600", flexShrink: 1 }}
+                        >
+                          {titleText}
+                        </Text>
+
+                        {isLive ? (
+                          <View style={styles.activeBadge}>
+                            <View style={styles.activeDot} />
+                            <Text
+                              selectable={false}
+                              numberOfLines={1}
+                              style={{ color: theme.colors.statusSuccess, fontSize: 11, fontWeight: "600" }}
+                            >
+                              {act.runningCount > 1
+                                ? t("cards.activeCount", { count: act.runningCount })
+                                : t("cards.activeNow")}
+                              {act.activeModel ? ` · ${act.activeModel}` : ""}
+                            </Text>
+                          </View>
+                        ) : null}
+
+                        {card.plan ? (
+                          <View style={styles.tagChip}>
+                            <Text selectable={false} style={styles.muted}>
+                              {card.plan}
+                            </Text>
+                          </View>
+                        ) : null}
+
+                        {card.origin === "extra-feed" ? (
+                          <View style={styles.tagChip}>
+                            <Text
+                              selectable={false}
+                              style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "600" }}
+                            >
+                              {card.sourceName
+                                ? t("cards.originExtraNamed", { source: card.sourceName })
+                                : t("cards.originExtra")}
+                            </Text>
+                          </View>
+                        ) : null}
                       </View>
 
-                      <Pressable
-                        accessibilityRole="checkbox"
-                        accessibilityState={{ checked: shown }}
-                        style={[styles.checkboxBox, shown && styles.checkboxBoxChecked]}
-                        onPress={() => void toggleCardVisibility(card)}
-                      >
-                        {shown ? (
-                          <Icon name="Check" size={12} color={theme.colors.accentForeground} />
-                        ) : null}
-                      </Pressable>
+                      <View style={styles.subRightRow}>
+                        <Text selectable={false} style={[styles.pctText, { color: pctColor }]}>
+                          {pct == null
+                            ? "-"
+                            : `${widgetMode === "used" ? t("cards.usedPrefix") : ""}${Math.round(pct)}%`}
+                        </Text>
 
-                      <ProviderIcon provider={card.provider} size={17} color={theme.colors.foreground} />
-                      <Text
-                        numberOfLines={1}
-                        style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "600", flexShrink: 1 }}
-                      >
-                        {titleText}
-                      </Text>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={t("cards.renameBtn")}
+                          style={styles.btnMini}
+                          onPress={() => startEditingName(card)}
+                        >
+                          <Icon name="Pencil" size={11} color={theme.colors.foregroundMuted} />
+                        </Pressable>
 
-                      {card.plan ? (
-                        <View style={styles.tagChip}>
-                          <Text style={styles.muted}>{card.plan}</Text>
-                        </View>
-                      ) : null}
-
-                      {card.origin === "extra-feed" ? (
-                        <View style={styles.tagChip}>
-                          <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "600" }}>
-                            {t("cards.originExtra")}
-                          </Text>
-                        </View>
-                      ) : null}
+                        <Pressable
+                          accessibilityRole="button"
+                          style={[styles.btnMini, idx === 0 && { opacity: 0.35 }]}
+                          disabled={idx === 0}
+                          onPress={() => void reorderCards(idx, idx - 1)}
+                        >
+                          <Icon name="ArrowUp" size={12} color={theme.colors.foreground} />
+                        </Pressable>
+                        <Pressable
+                          accessibilityRole="button"
+                          style={[styles.btnMini, idx === allCards.length - 1 && { opacity: 0.35 }]}
+                          disabled={idx === allCards.length - 1}
+                          onPress={() => void reorderCards(idx, idx + 1)}
+                        >
+                          <Icon name="ArrowDown" size={12} color={theme.colors.foreground} />
+                        </Pressable>
+                      </View>
                     </View>
 
-                    <View style={styles.subRightRow}>
-                      <Text style={[styles.pctText, { color: pctColor }]}>
-                        {pct == null
-                          ? "-"
-                          : `${widgetMode === "used" ? t("cards.usedPrefix") : ""}${Math.round(pct)}%`}
+                    {card.windows.length > 0 ? (
+                      <View style={styles.windowsGrid}>
+                        {card.windows.map((win, wIdx) => {
+                          const wPct =
+                            widgetMode === "used" ? win.usedPercent : win.remainingPercent;
+                          const wConsumed =
+                            wPct == null ? 0 : widgetMode === "used" ? wPct : 100 - wPct;
+                          const wColor =
+                            wConsumed >= 90
+                              ? theme.colors.statusDanger
+                              : wConsumed >= 75
+                                ? theme.colors.statusWarning
+                                : theme.colors.foreground;
+                          return (
+                            <View
+                              key={`${win.id}-${wIdx}`}
+                              style={[
+                                styles.windowTile,
+                                useHalfTiles ? styles.windowTileHalf : styles.windowTileFull,
+                              ]}
+                            >
+                              <View style={styles.metaRow}>
+                                <Text
+                                  selectable={false}
+                                  numberOfLines={1}
+                                  style={{
+                                    color: theme.colors.foreground,
+                                    fontSize: 12,
+                                    fontWeight: "500",
+                                    flexShrink: 1,
+                                  }}
+                                >
+                                  {win.label}
+                                </Text>
+                                <Text
+                                  selectable={false}
+                                  style={{
+                                    color: wColor,
+                                    fontSize: 12,
+                                    fontWeight: "700",
+                                    fontVariant: ["tabular-nums"],
+                                  }}
+                                >
+                                  {wPct == null
+                                    ? "-"
+                                    : `${widgetMode === "used" ? t("cards.usedPrefix") : ""}${Math.round(wPct)}%`}
+                                </Text>
+                              </View>
+                              {renderProgressFill(win, true)}
+                              <Text selectable={false} style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                                {formatReset(win)}
+                              </Text>
+                            </View>
+                          );
+                        })}
+                      </View>
+                    ) : (
+                      <Text selectable={false} style={styles.muted}>
+                        {t("cards.noWindows")}
                       </Text>
+                    )}
 
-                      <Pressable
-                        accessibilityRole="button"
-                        style={styles.btnMini}
-                        onPress={() => startEditingName(card)}
-                      >
-                        <Icon name="Pencil" size={11} color={theme.colors.foregroundMuted} />
-                        <Text style={styles.muted}>{t("cards.renameBtn")}</Text>
-                      </Pressable>
-
-                      <Pressable
-                        accessibilityRole="button"
-                        style={[styles.btnMini, idx === 0 && { opacity: 0.35 }]}
-                        disabled={idx === 0}
-                        onPress={() => void reorderCards(idx, idx - 1)}
-                      >
-                        <Icon name="ArrowUp" size={12} color={theme.colors.foreground} />
-                      </Pressable>
-                      <Pressable
-                        accessibilityRole="button"
-                        style={[styles.btnMini, idx === allCards.length - 1 && { opacity: 0.35 }]}
-                        disabled={idx === allCards.length - 1}
-                        onPress={() => void reorderCards(idx, idx + 1)}
-                      >
-                        <Icon name="ArrowDown" size={12} color={theme.colors.foreground} />
-                      </Pressable>
-                    </View>
-                  </View>
-
-                  {renderProgressFill(primary)}
-
-                  <View style={styles.metaRow}>
-                    <Text style={styles.muted}>
-                      {primary ? `${primary.label} · ${formatReset(primary)}` : t("cards.noWindows")}
-                      {card.stale ? ` · ${t("cards.staleBadge")}` : ""}
-                    </Text>
-
-                    <View style={styles.actionsRow}>
-                      <Text style={styles.muted}>
-                        {secondary
-                          ? `${secondary.label} ${
-                              widgetMode === "used"
-                                ? Math.round(secondary.usedPercent ?? 0)
-                                : Math.round(secondary.remainingPercent ?? 0)
-                            }%`
-                          : ""}
-                        {card.usage?.today
-                          ? `${secondary ? " · " : ""}${t("cards.secondaryTokens", {
+                    <View style={styles.metaRow}>
+                      <View style={styles.actionsRow}>
+                        {card.usage?.today ? (
+                          <Text selectable={false} style={styles.muted}>
+                            {t("cards.todayTokens", {
                               tokens: compactNumber(card.usage.today.totalTokens),
-                            })}`
-                          : ""}
-                      </Text>
+                              requests: card.usage.today.requests,
+                            })}
+                          </Text>
+                        ) : null}
+                        {card.usage?.week ? (
+                          <Text selectable={false} style={styles.muted}>
+                            {t("cards.weekTokens", {
+                              tokens: compactNumber(card.usage.week.totalTokens),
+                            })}
+                          </Text>
+                        ) : null}
+                        {!isLive && recentText ? (
+                          <Text selectable={false} style={styles.muted}>
+                            {recentText}
+                            {act?.activeModel ? ` · ${act.activeModel}` : ""}
+                          </Text>
+                        ) : null}
+                        {card.stale ? (
+                          <Text selectable={false} style={{ color: theme.colors.statusWarning, fontSize: 11 }}>
+                            {t("cards.staleBadge")}
+                          </Text>
+                        ) : null}
+                      </View>
 
                       <Pressable
                         accessibilityRole="button"
@@ -1373,106 +1626,108 @@ export function WidgetScreen({ theme, host, layout, onOpenSettings }: WidgetScre
                             .catch(() => toast.error(t("pairing.toastCopyFail")))
                         }
                       >
-                        <Text style={styles.muted}>{t("cards.paramIdChip", { id: card.id })}</Text>
-                      </Pressable>
-                    </View>
-                  </View>
-
-                  {card.error ? (
-                    <Text style={{ color: theme.colors.statusWarning, fontSize: 12 }}>
-                      {card.error}
-                      {card.provider === "codex" && /fetch failed/i.test(card.error)
-                        ? ` ${t("cards.codexProxyHint")}`
-                        : ""}
-                    </Text>
-                  ) : null}
-
-                  {hasDuplicateChoice && card.duplicateKey ? (
-                    <View style={styles.duplicateBar}>
-                      <Text style={styles.muted}>{t("cards.dupSourceLabel")}</Text>
-                      <View style={styles.segmentedWrap}>
-                        {SOURCE_PREF_OPTIONS.map((opt) => {
-                          const active = currentPref === opt.value;
-                          return (
-                            <Pressable
-                              key={opt.value}
-                              accessibilityRole="button"
-                              style={[styles.segmentedItem, active && styles.segmentedItemActive]}
-                              onPress={() =>
-                                void changeSourcePreference(
-                                  card.duplicateKey!,
-                                  opt.value,
-                                  t(opt.toastKey),
-                                )
-                              }
-                            >
-                              <Text
-                                style={{
-                                  color: active
-                                    ? theme.colors.accentForeground
-                                    : theme.colors.foreground,
-                                  fontSize: 12,
-                                  fontWeight: active ? "600" : "500",
-                                }}
-                              >
-                                {t(opt.labelKey)}
-                              </Text>
-                            </Pressable>
-                          );
-                        })}
-                      </View>
-                    </View>
-                  ) : null}
-
-                  {isEditingName ? (
-                    <View style={styles.renameBar}>
-                      <TextInput
-                        style={styles.textInput}
-                        value={editingNameText}
-                        maxLength={32}
-                        autoFocus
-                        placeholder={t("cards.renamePlaceholder", { defaultName: card.label })}
-                        placeholderTextColor={theme.colors.foregroundMuted}
-                        returnKeyType="done"
-                        onChangeText={setEditingNameText}
-                        onSubmitEditing={() => void saveCustomCardName(card, editingNameText)}
-                      />
-                      <Pressable
-                        accessibilityRole="button"
-                        style={styles.btnMiniAccent}
-                        onPress={() => void saveCustomCardName(card, editingNameText)}
-                      >
-                        <Text
-                          style={{
-                            color: theme.colors.accentForeground,
-                            fontSize: 12,
-                            fontWeight: "600",
-                          }}
-                        >
-                          {t("cards.saveBtn")}
+                        <Text selectable={false} style={styles.muted}>
+                          {t("cards.paramIdChip", { id: card.id })}
                         </Text>
                       </Pressable>
-                      {savedCustom ? (
+                    </View>
+
+                    {card.error ? (
+                      <Text style={{ color: theme.colors.statusWarning, fontSize: 12 }}>
+                        {card.error}
+                        {card.provider === "codex" && /fetch failed/i.test(card.error)
+                          ? ` ${t("cards.codexProxyHint")}`
+                          : ""}
+                      </Text>
+                    ) : null}
+
+                    {hasDuplicateChoice && card.duplicateKey ? (
+                      <View style={styles.duplicateBar}>
+                        <Text style={styles.muted}>{t("cards.dupSourceLabel")}</Text>
+                        <View style={styles.segmentedWrap}>
+                          {SOURCE_PREF_OPTIONS.map((opt) => {
+                            const active = currentPref === opt.value;
+                            return (
+                              <Pressable
+                                key={opt.value}
+                                accessibilityRole="button"
+                                style={[styles.segmentedItem, active && styles.segmentedItemActive]}
+                                onPress={() =>
+                                  void changeSourcePreference(
+                                    card.duplicateKey!,
+                                    opt.value,
+                                    t(opt.toastKey),
+                                  )
+                                }
+                              >
+                                <Text
+                                  style={{
+                                    color: active
+                                      ? theme.colors.accentForeground
+                                      : theme.colors.foreground,
+                                    fontSize: 12,
+                                    fontWeight: active ? "600" : "500",
+                                  }}
+                                >
+                                  {t(opt.labelKey)}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                      </View>
+                    ) : null}
+
+                    {isEditingName ? (
+                      <View style={styles.renameBar}>
+                        <TextInput
+                          style={styles.textInput}
+                          value={editingNameText}
+                          maxLength={32}
+                          autoFocus
+                          placeholder={t("cards.renamePlaceholder", { defaultName: card.label })}
+                          placeholderTextColor={theme.colors.foregroundMuted}
+                          returnKeyType="done"
+                          onChangeText={setEditingNameText}
+                          onSubmitEditing={() => void saveCustomCardName(card, editingNameText)}
+                        />
+                        <Pressable
+                          accessibilityRole="button"
+                          style={styles.btnMiniAccent}
+                          onPress={() => void saveCustomCardName(card, editingNameText)}
+                        >
+                          <Text
+                            style={{
+                              color: theme.colors.accentForeground,
+                              fontSize: 12,
+                              fontWeight: "600",
+                            }}
+                          >
+                            {t("cards.saveBtn")}
+                          </Text>
+                        </Pressable>
+                        {savedCustom ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            style={styles.btnMini}
+                            onPress={() => void saveCustomCardName(card, "")}
+                          >
+                            <Text style={styles.muted}>{t("cards.resetNameBtn")}</Text>
+                          </Pressable>
+                        ) : null}
                         <Pressable
                           accessibilityRole="button"
                           style={styles.btnMini}
-                          onPress={() => void saveCustomCardName(card, "")}
+                          onPress={() => setEditingNameId(null)}
                         >
-                          <Text style={styles.muted}>{t("cards.resetNameBtn")}</Text>
+                          <Text style={styles.muted}>{t("cards.cancelBtn")}</Text>
                         </Pressable>
-                      ) : null}
-                      <Pressable
-                        accessibilityRole="button"
-                        style={styles.btnMini}
-                        onPress={() => setEditingNameId(null)}
-                      >
-                        <Text style={styles.muted}>{t("cards.cancelBtn")}</Text>
-                      </Pressable>
-                    </View>
-                  ) : null}
-                </View>
-              );
-            })
+                      </View>
+                    ) : null}
+                  </View>
+                );
+              })}
+            </View>
           ) : (
             <View style={styles.surfaceCard}>
               <Text style={styles.muted}>{t("cards.emptyState")}</Text>

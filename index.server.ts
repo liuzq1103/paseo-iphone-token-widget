@@ -10,13 +10,23 @@ import {
   setSecretsRpc,
   testConnectionRpc,
 } from "./shared/rpc";
-import { WidgetSettingsSchema, widgetSettings, type WidgetSettings } from "./shared/settings";
+import {
+  WidgetSettingsSchema,
+  resolveEffectiveExtraFeeds,
+  widgetSettings,
+  type WidgetSettings,
+} from "./shared/settings";
 import type { WidgetStatusPayload } from "./shared/types";
 import { CloudSnapshotPusher, buildCloudStatus } from "./server/cloudPush";
-import { UsageCollector, displayFromSettings, orderAllCards } from "./server/collector";
+import {
+  UsageCollector,
+  displayFromSettings,
+  orderAllCards,
+  type LiveProviderActivity,
+} from "./server/collector";
 import { DirectHttpController } from "./server/httpServer";
 import { renderQrSvg } from "./server/qr";
-import { fetchExternalQuotaFeed, type PaseoServerApi } from "./server/quotas";
+import { fetchExternalQuotaFeed, normalizeProviderFamily, type PaseoServerApi } from "./server/quotas";
 import {
   addDevice,
   deleteDevice,
@@ -25,6 +35,7 @@ import {
   newToken,
   readJsonFile,
   renameDevice,
+  resolveFeedToken,
   resolvePluginDataDir,
   revokeDevice,
   rotatePairing,
@@ -34,6 +45,7 @@ import {
 import { detectTailscale, type TailscaleDetection } from "./server/tailnet";
 import { renderSetupUsageWidgetScript } from "./server/templates/setupUsageWidget";
 import { renderUsageWidgetScript, type PairedEmbedConfig } from "./server/templates/usageWidget";
+import { inferProviderFamilyFromModel } from "./server/tokens";
 
 const TAILNET_REFRESH_MS = 5 * 60_000;
 
@@ -46,6 +58,7 @@ export default function contribute(server: PluginServerContext) {
 
   let activeSettings: WidgetSettings = WidgetSettingsSchema.parse({});
   let daemonApi: PaseoServerApi | null = null;
+  const activeTurns = new Map<string, { family: string; model: string | null; startedAt: number }>();
   let state: PluginPersistedState | null = null;
   let tailnet: TailscaleDetection = {
     installed: false,
@@ -99,12 +112,87 @@ export default function contribute(server: PluginServerContext) {
     }
   };
 
+  const resolveAgentFamily = (provider: string, model: string | null): string => {
+    const cleanModel = (model || "").trim();
+    if (cleanModel) {
+      const fromModel = inferProviderFamilyFromModel(cleanModel, "");
+      if (fromModel) return fromModel;
+    }
+    return normalizeProviderFamily(provider || "custom").family;
+  };
+
+  const readLiveAgentActivity = async (): Promise<Record<string, LiveProviderActivity>> => {
+    const now = Date.now();
+    for (const [id, entry] of activeTurns.entries()) {
+      if (now - entry.startedAt > 30 * 60_000) {
+        activeTurns.delete(id);
+      }
+    }
+
+    const byFamily = new Map<string, { runningCount: number; lastMs: number; model: string | null }>();
+    const bump = (family: string, running: boolean, tsMs: number, model: string | null) => {
+      const cur = byFamily.get(family) || { runningCount: 0, lastMs: 0, model: null };
+      if (running) cur.runningCount += 1;
+      if (tsMs > cur.lastMs) {
+        cur.lastMs = tsMs;
+        if (model) cur.model = model;
+      } else if (running && model && !cur.model) {
+        cur.model = model;
+      }
+      byFamily.set(family, cur);
+    };
+
+    if (daemonApi?.agents?.list) {
+      try {
+        const res = await daemonApi.agents.list({ scope: "active" });
+        for (const row of res.entries || []) {
+          const agent = row.agent;
+          if (!agent) continue;
+          const model = agent.model || null;
+          const family = resolveAgentFamily(agent.provider, model);
+          const running = agent.status === "running" || agent.status === "initializing";
+          const tsMs = Math.max(
+            Date.parse(agent.updatedAt || "") || 0,
+            Date.parse(agent.lastUserMessageAt || "") || 0,
+            Date.parse(agent.activeTurn?.startedAt || "") || 0,
+          );
+          bump(family, running, tsMs, model);
+          if (running && agent.id) {
+            activeTurns.set(agent.id, { family, model, startedAt: tsMs || now });
+          } else if (agent.id && agent.status && !running) {
+            activeTurns.delete(agent.id);
+          }
+        }
+      } catch {
+        // Ignore transient daemon list failure and fall back to hook state
+      }
+    }
+
+    for (const entry of activeTurns.values()) {
+      const cur = byFamily.get(entry.family);
+      if (!cur || cur.runningCount === 0) {
+        bump(entry.family, true, entry.startedAt, entry.model);
+      }
+    }
+
+    const out: Record<string, LiveProviderActivity> = {};
+    for (const [family, info] of byFamily.entries()) {
+      out[family] = {
+        runningCount: info.runningCount,
+        lastActiveAt: info.lastMs > 0 ? new Date(info.lastMs).toISOString() : null,
+        activeModel: info.model,
+      };
+    }
+    return out;
+  };
+
   const collector = new UsageCollector({
     snapshotFile,
     tokenCacheFile,
     getPaseoApi: () => daemonApi,
     getSettings: () => activeSettings,
     getSecrets: () => getStateSync().secrets,
+    getLiveActivity: readLiveAgentActivity,
     onUpdated: () => {
       if (activeSettings.cloudEnabled) {
         void cloudPusher.push(false);
@@ -178,7 +266,9 @@ export default function contribute(server: PluginServerContext) {
     if (prefChanged) {
       collector.remerge();
     }
-    const extraChanged = prev.extraQuotaUrl !== next.values.extraQuotaUrl;
+    const extraChanged =
+      prev.extraQuotaUrl !== next.values.extraQuotaUrl ||
+      JSON.stringify(prev.extraQuotaFeeds) !== JSON.stringify(next.values.extraQuotaFeeds);
     if (extraChanged) {
       void collector.refresh(false);
     } else if (activeSettings.cloudEnabled) {
@@ -186,8 +276,23 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  const unhookTurn = server.addHook("agent.turn.after", async (_payload, ctx) => {
+  const unhookTurnBefore = server.addHook("agent.turn.before", async (payload, ctx) => {
     capturePaseo(ctx.paseo);
+    const family = normalizeProviderFamily(payload.agent.provider || "custom").family;
+    activeTurns.set(payload.agent.id, { family, model: null, startedAt: Date.now() });
+  });
+
+  const unhookTurn = server.addHook("agent.turn.after", async (payload, ctx) => {
+    capturePaseo(ctx.paseo);
+    activeTurns.delete(payload.agent.id);
+  });
+
+  const unhookClose = server.addHook("agent.close.after", async (payload) => {
+    activeTurns.delete(payload.agent.id);
+  });
+
+  const unhookArchive = server.addHook("agent.archive.after", async (payload) => {
+    activeTurns.delete(payload.agent.id);
   });
 
   const tailnetTimer = setInterval(() => {
@@ -373,11 +478,25 @@ export default function contribute(server: PluginServerContext) {
         }
       }
       if (input.extraQuotaToken !== undefined) {
-        if (input.extraQuotaToken === null || !input.extraQuotaToken.trim()) {
+        if (input.extraQuotaFeedId) {
+          current.secrets.extraQuotaTokens = { ...(current.secrets.extraQuotaTokens || {}) };
+          if (input.extraQuotaToken === null || !input.extraQuotaToken.trim()) {
+            delete current.secrets.extraQuotaTokens[input.extraQuotaFeedId];
+            if (input.extraQuotaFeedId === "legacy") delete current.secrets.extraQuotaToken;
+          } else {
+            const cleaned = input.extraQuotaToken.trim();
+            current.secrets.extraQuotaTokens[input.extraQuotaFeedId] = cleaned;
+            if (input.extraQuotaFeedId === "legacy") current.secrets.extraQuotaToken = cleaned;
+          }
+        } else if (input.extraQuotaToken === null || !input.extraQuotaToken.trim()) {
           delete current.secrets.extraQuotaToken;
         } else {
           current.secrets.extraQuotaToken = input.extraQuotaToken.trim();
         }
+      }
+      if (input.removeExtraQuotaFeedId && current.secrets.extraQuotaTokens) {
+        delete current.secrets.extraQuotaTokens[input.removeExtraQuotaFeedId];
+        if (input.removeExtraQuotaFeedId === "legacy") delete current.secrets.extraQuotaToken;
       }
       await saveState();
       const cloud = buildCloudStatus(activeSettings, current.secrets, current.cloudMeta);
@@ -387,11 +506,12 @@ export default function contribute(server: PluginServerContext) {
         hasPushToken: cloud.hasPushToken,
         hasPullToken: cloud.hasPullToken,
         hasExtraFeedToken: extraQuota.hasExtraFeedToken,
+        feedTokenIds: Object.keys(current.secrets.extraQuotaTokens || {}),
       };
     }),
   );
 
-  server.handle(testConnectionRpc, ({ target }, ctx) =>
+  server.handle(testConnectionRpc, ({ target, feedId }, ctx) =>
     withPaseo(ctx, async () => {
       await syncLatestSettings();
       if (target === "cloud-push") {
@@ -404,19 +524,56 @@ export default function contribute(server: PluginServerContext) {
       if (target === "extra-quota") {
         const startedAt = Date.now();
         const current = getStateSync();
+        const feeds = resolveEffectiveExtraFeeds(activeSettings);
         try {
-          const cards = await fetchExternalQuotaFeed(
-            activeSettings.extraQuotaUrl,
-            current.secrets.extraQuotaToken,
+          if (feedId) {
+            const feed = feeds.find((f) => f.id === feedId);
+            if (!feed || !feed.url.trim()) {
+              return {
+                ok: false,
+                latencyMs: Date.now() - startedAt,
+                detail: "External quota feed URL is empty.",
+                error: "Please enter a valid URL before testing.",
+              };
+            }
+            const token = resolveFeedToken(current.secrets, feed.id, feeds.length === 1);
+            const cards = await fetchExternalQuotaFeed(feed.url, token);
+            await collector.refresh(false);
+            const labels = cards.map((c) => c.label).join(", ");
+            const prefix = feed.name.trim() ? `${feed.name.trim()}: ` : "";
+            return {
+              ok: true,
+              latencyMs: Date.now() - startedAt,
+              detail: cards.length
+                ? `${prefix}Fetched ${cards.length} card(s): ${labels}`
+                : `${prefix}Feed reachable, but returned 0 cards.`,
+            };
+          }
+
+          const enabledFeeds = feeds.filter((f) => f.enabled && f.url.trim());
+          if (enabledFeeds.length === 0) {
+            return {
+              ok: false,
+              latencyMs: Date.now() - startedAt,
+              detail: "No enabled external quota feeds configured.",
+              error: "Add and enable at least one feed URL.",
+            };
+          }
+          const fetched = await Promise.all(
+            enabledFeeds.map(async (feed) => {
+              const token = resolveFeedToken(current.secrets, feed.id, feeds.length === 1);
+              return fetchExternalQuotaFeed(feed.url, token);
+            }),
           );
           await collector.refresh(false);
-          const labels = cards.map((c) => c.label).join(", ");
+          const all = fetched.flat();
+          const labels = all.map((c) => c.label).join(", ");
           return {
             ok: true,
             latencyMs: Date.now() - startedAt,
-            detail: cards.length
-              ? `Fetched ${cards.length} card(s): ${labels}`
-              : "Feed reachable, but returned 0 cards.",
+            detail: all.length
+              ? `Fetched ${all.length} card(s) across ${enabledFeeds.length} source(s): ${labels}`
+              : "Feeds reachable, but returned 0 cards.",
           };
         } catch (error) {
           return {
@@ -450,7 +607,7 @@ export default function contribute(server: PluginServerContext) {
           return {
             ok: true,
             latencyMs: Date.now() - startedAt,
-            detail: `${probeUrl} -> ${json.service || "ok"} (v${json.version || "1.4.1"})`,
+            detail: `${probeUrl} -> ${json.service || "ok"} (v${json.version || "1.5.0"})`,
           };
         } finally {
           clearTimeout(timer);
@@ -536,7 +693,10 @@ export default function contribute(server: PluginServerContext) {
     disposed = true;
     clearInterval(tailnetTimer);
     unsubSettings();
+    unhookTurnBefore();
     unhookTurn();
+    unhookClose();
+    unhookArchive();
     collector.stop();
     cloudPusher.stop();
     await httpController.stop();

@@ -15,7 +15,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { getStatusRpc, setSecretsRpc, testConnectionRpc } from "../shared/rpc";
-import { widgetSettings, type WidgetSettings } from "../shared/settings";
+import { resolveEffectiveExtraFeeds, widgetSettings, type WidgetSettings } from "../shared/settings";
+import type { ExternalQuotaFeedConfig } from "../shared/types";
 import { useWidgetI18n } from "./i18n";
 
 export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
@@ -33,11 +34,11 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
   });
 
   const [portDraft, setPortDraft] = useState<string | null>(null);
-  const [extraUrlDraft, setExtraUrlDraft] = useState<string | null>(null);
+  const [feedDrafts, setFeedDrafts] = useState<Record<string, { name?: string; url?: string }>>({});
+  const [feedTokenDrafts, setFeedTokenDrafts] = useState<Record<string, string>>({});
   const [githubTokenDraft, setGithubTokenDraft] = useState<string>("");
   const [pushTokenDraft, setPushTokenDraft] = useState<string>("");
   const [pullTokenDraft, setPullTokenDraft] = useState<string>("");
-  const [extraTokenDraft, setExtraTokenDraft] = useState<string>("");
   const [formEpoch, setFormEpoch] = useState<number>(0);
   const [secretEpoch, setSecretEpoch] = useState<number>(0);
 
@@ -60,14 +61,22 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
         (vars.extraQuotaToken === null &&
           vars.githubToken === undefined &&
           vars.webhookPushToken === undefined);
-      toast.show(
-        onlyClearing ? t("settingsPage.credClearedToast") : t("settingsPage.credSavedToast"),
-        { variant: "success" },
-      );
+      if (!vars.removeExtraQuotaFeedId) {
+        toast.show(
+          onlyClearing ? t("settingsPage.credClearedToast") : t("settingsPage.credSavedToast"),
+          { variant: "success" },
+        );
+      }
       setGithubTokenDraft("");
       setPushTokenDraft("");
       setPullTokenDraft("");
-      setExtraTokenDraft("");
+      if (vars.extraQuotaFeedId) {
+        setFeedTokenDrafts((prev) => {
+          const next = { ...prev };
+          delete next[vars.extraQuotaFeedId!];
+          return next;
+        });
+      }
       setSecretEpoch((n) => n + 1);
       void queryClient.invalidateQueries({ queryKey: ["widget-status", host.id] });
     },
@@ -75,7 +84,7 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
   });
 
   const testMutation = useMutation({
-    mutationFn: (target: "extra-quota") => runTest({ target }),
+    mutationFn: (input: { target: "extra-quota"; feedId?: string }) => runTest(input),
     onSuccess: (res) => {
       if (res.ok) toast.show(`${res.detail} (${res.latencyMs}ms)`, { variant: "success" });
       else toast.error(res.error || res.detail);
@@ -100,9 +109,9 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
   const values = settings.values;
   const cloud = statusQuery.data?.cloud;
   const extra = statusQuery.data?.extraQuota;
+  const effectiveFeeds = resolveEffectiveExtraFeeds(values);
 
   const effectivePort = (portDraft ?? String(values.directPort)).trim();
-  const effectiveExtraUrl = (extraUrlDraft ?? values.extraQuotaUrl).trim();
 
   const waitRevisionAdvance = (prevRev: string): Promise<void> =>
     new Promise<void>((resolve) => {
@@ -153,29 +162,106 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
     return false;
   }
 
-  async function handleSaveAndTestExtraFeed() {
+  async function handleSaveAndTestFeed(feed: ExternalQuotaFeedConfig) {
     if (settings.status !== "ready") return;
-    if (effectiveExtraUrl !== values.extraQuotaUrl) {
-      const ok = await saveWithRetry((prev) => ({ ...prev, extraQuotaUrl: effectiveExtraUrl }));
+    const draft = feedDrafts[feed.id];
+    const nextName = (draft?.name ?? feed.name).trim().slice(0, 32);
+    const nextUrl = (draft?.url ?? feed.url).trim();
+    const baseList = resolveEffectiveExtraFeeds(settings.values);
+    const nextList = baseList.map((entry) =>
+      entry.id === feed.id ? { ...entry, name: nextName, url: nextUrl } : entry,
+    );
+
+    if (
+      JSON.stringify(nextList) !== JSON.stringify(settings.values.extraQuotaFeeds) ||
+      settings.values.extraQuotaUrl
+    ) {
+      const ok = await saveWithRetry((prev) => ({
+        ...prev,
+        extraQuotaFeeds: nextList,
+        extraQuotaUrl: "",
+      }));
       if (!ok) {
         toast.error(settingsRef.current.saveError || t("settingsPage.retryUrlFail"));
         return;
       }
-      setExtraUrlDraft(null);
+      setFeedDrafts((prev) => {
+        const next = { ...prev };
+        delete next[feed.id];
+        return next;
+      });
     }
 
-    const tokenText = extraTokenDraft.trim();
+    const tokenText = (feedTokenDrafts[feed.id] || "").trim();
     if (tokenText) {
-      await secretMutation.mutateAsync({ extraQuotaToken: tokenText });
+      await secretMutation.mutateAsync({
+        extraQuotaToken: tokenText,
+        extraQuotaFeedId: feed.id,
+      });
     }
 
-    if (!effectiveExtraUrl) {
+    if (!nextUrl) {
       toast.show(t("settingsPage.extraDisabledToast"), { variant: "success" });
       void queryClient.invalidateQueries({ queryKey: ["widget-status", host.id] });
       return;
     }
 
-    testMutation.mutate("extra-quota");
+    testMutation.mutate({ target: "extra-quota", feedId: feed.id });
+  }
+
+  async function handleAddFeed() {
+    if (settings.status !== "ready") return;
+    const baseList = resolveEffectiveExtraFeeds(settings.values);
+    const newId = `feed-${Date.now().toString(36).slice(-6)}`;
+    const nextList: ExternalQuotaFeedConfig[] = [
+      ...baseList,
+      { id: newId, name: "", url: "", enabled: true },
+    ];
+    await patchAndSave(
+      { extraQuotaFeeds: nextList, extraQuotaUrl: "" },
+      t("settingsPage.extraAddedToast"),
+    );
+  }
+
+  async function handleToggleFeed(feed: ExternalQuotaFeedConfig, index: number) {
+    if (settings.status !== "ready") return;
+    const baseList = resolveEffectiveExtraFeeds(settings.values);
+    const nextEnabled = !feed.enabled;
+    const nextList = baseList.map((entry) =>
+      entry.id === feed.id ? { ...entry, enabled: nextEnabled } : entry,
+    );
+    const title = feed.name.trim() || t("settingsPage.extraDefaultName", { index: index + 1 });
+    await patchAndSave(
+      { extraQuotaFeeds: nextList, extraQuotaUrl: "" },
+      t("settingsPage.extraToggledToast", {
+        name: title,
+        state: nextEnabled ? t("settingsPage.extraEnableBtn") : t("settingsPage.extraPausedBadge"),
+      }),
+    );
+  }
+
+  async function handleDeleteFeed(feed: ExternalQuotaFeedConfig, index: number) {
+    if (settings.status !== "ready") return;
+    const baseList = resolveEffectiveExtraFeeds(settings.values);
+    const nextList = baseList.filter((entry) => entry.id !== feed.id);
+    const title = feed.name.trim() || t("settingsPage.extraDefaultName", { index: index + 1 });
+    const ok = await patchAndSave(
+      { extraQuotaFeeds: nextList, extraQuotaUrl: "" },
+      t("settingsPage.extraDeletedToast", { name: title }),
+    );
+    if (ok) {
+      setFeedDrafts((prev) => {
+        const next = { ...prev };
+        delete next[feed.id];
+        return next;
+      });
+      setFeedTokenDrafts((prev) => {
+        const next = { ...prev };
+        delete next[feed.id];
+        return next;
+      });
+      secretMutation.mutate({ removeExtraQuotaFeedId: feed.id });
+    }
   }
 
   async function handleResetAll() {
@@ -183,7 +269,8 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
     const ok = await settings.reset();
     if (ok) {
       setPortDraft(null);
-      setExtraUrlDraft(null);
+      setFeedDrafts({});
+      setFeedTokenDrafts({});
       setFormEpoch((n) => n + 1);
       toast.show(t("settingsPage.resetToast"), { variant: "success" });
       void queryClient.invalidateQueries({ queryKey: ["widget-status", host.id] });
@@ -337,43 +424,116 @@ export function WidgetSettingsScreen({ theme, host }: PluginSurfaceProps) {
 
       <SettingsSection title={t("settingsPage.sectionExtraFeed")}>
         <SettingsCard>
-          <SettingsInput
-            key={`extra-url-${formEpoch}`}
-            label={t("settingsPage.extraUrlLabel")}
-            hint={t("settingsPage.extraUrlHint")}
-            initialValue={extraUrlDraft ?? values.extraQuotaUrl}
-            onChangeText={setExtraUrlDraft}
-            placeholder="http://127.0.0.1:3425/v1"
-          />
-          <SettingsInput
-            key={`extra-tok-${secretEpoch}`}
-            label={t("settingsPage.extraTokenLabel")}
-            hint={
-              extra?.hasExtraFeedToken
-                ? t("settingsPage.extraTokenHintSaved")
-                : t("settingsPage.extraTokenHintUnset")
-            }
-            initialValue=""
-            secureTextEntry
-            onChangeText={setExtraTokenDraft}
-            placeholder={t("settingsPage.extraTokenPlaceholder")}
-          />
           <SettingsAction
-            label={t("settingsPage.extraTestLabel")}
-            hint={extraActionHint}
-            actionLabel={
-              testMutation.isPending ? t("settingsPage.testingBtn") : t("settingsPage.saveAndTestBtn")
-            }
-            onPress={() => void handleSaveAndTestExtraFeed()}
+            label={t("settingsPage.extraAllCount", { count: extra?.extraFeedCount ?? 0 })}
+            hint={t("settingsPage.extraUrlHint")}
+            actionLabel={t("settingsPage.extraAddBtn")}
+            onPress={() => void handleAddFeed()}
           />
-          {extra?.hasExtraFeedToken ? (
-            <SettingsAction
-              label={t("settingsPage.extraClearTokenLabel")}
-              actionLabel={t("settingsPage.clearTokenBtn")}
-              onPress={() => secretMutation.mutate({ extraQuotaToken: null })}
-            />
-          ) : null}
         </SettingsCard>
+
+        {effectiveFeeds.length === 0 ? (
+          <SettingsCard>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
+              {t("settingsPage.extraEmptyHint")}
+            </Text>
+          </SettingsCard>
+        ) : (
+          effectiveFeeds.map((feed, index) => {
+            const draft = feedDrafts[feed.id];
+            const feedStatus = extra?.feeds?.find((f) => f.id === feed.id);
+            const hasToken = Boolean(feedStatus?.hasToken);
+            const displayTitle =
+              (draft?.name ?? feed.name).trim() ||
+              t("settingsPage.extraDefaultName", { index: index + 1 });
+            const statusHint = !feed.enabled
+              ? t("settingsPage.extraPausedBadge")
+              : feedStatus?.error
+                ? t("settingsPage.extraStatusErr", { error: feedStatus.error })
+                : feedStatus && feedStatus.count > 0
+                  ? t("settingsPage.extraStatusCount", { count: feedStatus.count })
+                  : t("settingsPage.extraStatusDisabled");
+
+            return (
+              <SettingsCard key={feed.id}>
+                <SettingsAction
+                  label={displayTitle}
+                  hint={statusHint}
+                  actionLabel={
+                    feed.enabled ? t("settingsPage.extraPauseBtn") : t("settingsPage.extraEnableBtn")
+                  }
+                  onPress={() => void handleToggleFeed(feed, index)}
+                />
+                <SettingsInput
+                  key={`feed-name-${feed.id}-${formEpoch}`}
+                  label={t("settingsPage.extraNameLabel")}
+                  initialValue={draft?.name ?? feed.name}
+                  onChangeText={(text) =>
+                    setFeedDrafts((prev) => ({
+                      ...prev,
+                      [feed.id]: { ...prev[feed.id], name: text },
+                    }))
+                  }
+                  placeholder={t("settingsPage.extraNamePlaceholder")}
+                />
+                <SettingsInput
+                  key={`feed-url-${feed.id}-${formEpoch}`}
+                  label={t("settingsPage.extraUrlLabel")}
+                  initialValue={draft?.url ?? feed.url}
+                  onChangeText={(text) =>
+                    setFeedDrafts((prev) => ({
+                      ...prev,
+                      [feed.id]: { ...prev[feed.id], url: text },
+                    }))
+                  }
+                  placeholder="http://127.0.0.1:3425/v1"
+                />
+                <SettingsInput
+                  key={`feed-tok-${feed.id}-${secretEpoch}`}
+                  label={t("settingsPage.extraTokenLabel")}
+                  hint={
+                    hasToken
+                      ? t("settingsPage.extraTokenHintSaved")
+                      : t("settingsPage.extraTokenHintUnset")
+                  }
+                  initialValue=""
+                  secureTextEntry
+                  onChangeText={(text) =>
+                    setFeedTokenDrafts((prev) => ({
+                      ...prev,
+                      [feed.id]: text,
+                    }))
+                  }
+                  placeholder={t("settingsPage.extraTokenPlaceholder")}
+                />
+                <SettingsAction
+                  label={t("settingsPage.extraTestLabel")}
+                  actionLabel={
+                    testMutation.isPending ? t("settingsPage.testingBtn") : t("settingsPage.saveAndTestBtn")
+                  }
+                  onPress={() => void handleSaveAndTestFeed(feed)}
+                />
+                {hasToken ? (
+                  <SettingsAction
+                    label={t("settingsPage.extraClearTokenLabel")}
+                    actionLabel={t("settingsPage.clearTokenBtn")}
+                    onPress={() =>
+                      secretMutation.mutate({
+                        extraQuotaToken: null,
+                        extraQuotaFeedId: feed.id,
+                      })
+                    }
+                  />
+                ) : null}
+                <SettingsAction
+                  label={`${displayTitle} · ${t("settingsPage.extraDeleteBtn")}`}
+                  actionLabel={t("settingsPage.extraDeleteBtn")}
+                  onPress={() => void handleDeleteFeed(feed, index)}
+                />
+              </SettingsCard>
+            );
+          })
+        )}
       </SettingsSection>
     </View>
   );

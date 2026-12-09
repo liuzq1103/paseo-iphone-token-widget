@@ -42,6 +42,7 @@ test("pluginMessages validates identical English and Chinese translation trees a
       push: "ok",
       requests: 3,
       shown: 3,
+      source: "LocalGW",
       state: "Saved",
       time: "12:00",
       to: "B",
@@ -49,7 +50,9 @@ test("pluginMessages validates identical English and Chinese translation trees a
       total: 5,
       url: "https://example.com",
       addr: "192.168.1.2",
+      ago: "2m ago",
       created: "10:00",
+      index: 1,
     });
     const zhText = translateKey("zh-CN", key, {
       count: 2,
@@ -73,6 +76,7 @@ test("pluginMessages validates identical English and Chinese translation trees a
       push: "✓",
       requests: 3,
       shown: 3,
+      source: "本机网关",
       state: "已保存",
       time: "12:00",
       to: "B",
@@ -80,7 +84,9 @@ test("pluginMessages validates identical English and Chinese translation trees a
       total: 5,
       url: "https://example.com",
       addr: "192.168.1.2",
+      ago: "2分钟前",
       created: "10:00",
+      index: 1,
     });
     assert.ok(enText.length > 0 && enText !== key, `Missing EN text for ${key}`);
     assert.ok(zhText.length > 0 && zhText !== key, `Missing ZH text for ${key}`);

@@ -28,6 +28,21 @@ export interface StoredSecrets {
   webhookPushToken?: string;
   webhookPullToken?: string;
   extraQuotaToken?: string;
+  extraQuotaTokens?: Record<string, string>;
+}
+
+export function resolveFeedToken(
+  secrets: StoredSecrets,
+  feedId: string,
+  isSingleLegacy = false,
+): string | undefined {
+  const perFeed = secrets.extraQuotaTokens?.[feedId]?.trim();
+  if (perFeed) return perFeed;
+  if (feedId === "legacy" || isSingleLegacy) {
+    const legacy = secrets.extraQuotaToken?.trim();
+    if (legacy) return legacy;
+  }
+  return undefined;
 }
 
 export interface CloudMetaState {

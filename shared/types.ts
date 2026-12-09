@@ -49,8 +49,22 @@ export const CardTodayUsageSchema = z.object({
     totalTokens: z.number(),
     requests: z.number(),
   }),
+  week: z
+    .object({
+      totalTokens: z.number(),
+      requests: z.number(),
+    })
+    .optional(),
 });
 export type CardTodayUsage = z.infer<typeof CardTodayUsageSchema>;
+
+export const CardActivitySchema = z.object({
+  state: z.enum(["active", "recent", "idle"]),
+  runningCount: z.number().int().min(0),
+  lastActiveAt: z.string().nullable(),
+  activeModel: z.string().nullable(),
+});
+export type CardActivity = z.infer<typeof CardActivitySchema>;
 
 export const CardOriginSchema = z.enum(["paseo", "extra-feed"]);
 export type CardOrigin = z.infer<typeof CardOriginSchema>;
@@ -67,6 +81,7 @@ export const SubscriptionCardSchema = z.object({
   plan: z.string(),
   status: z.enum(["available", "unavailable", "error"]),
   origin: CardOriginSchema.optional(),
+  sourceName: z.string().optional(),
   availableOrigins: z.array(CardOriginSchema).optional(),
   duplicateKey: z.string().optional(),
   error: z.string().nullable().optional(),
@@ -75,6 +90,7 @@ export const SubscriptionCardSchema = z.object({
   windows: z.array(QuotaWindowSchema),
   usage: CardTodayUsageSchema.nullable(),
   usageStale: z.boolean().optional(),
+  activity: CardActivitySchema.optional(),
 });
 export type SubscriptionCard = z.infer<typeof SubscriptionCardSchema>;
 
@@ -201,12 +217,32 @@ export const CloudStatusSchema = z.object({
 });
 export type CloudStatus = z.infer<typeof CloudStatusSchema>;
 
+export const ExternalQuotaFeedConfigSchema = z.object({
+  id: z.string().min(1).max(32),
+  name: z.string().max(32).default(""),
+  url: z.string().default(""),
+  enabled: z.boolean().default(true),
+});
+export type ExternalQuotaFeedConfig = z.infer<typeof ExternalQuotaFeedConfigSchema>;
+
+export const ExternalQuotaFeedStatusSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  url: z.string(),
+  enabled: z.boolean(),
+  hasToken: z.boolean(),
+  count: z.number(),
+  error: z.string(),
+});
+export type ExternalQuotaFeedStatus = z.infer<typeof ExternalQuotaFeedStatusSchema>;
+
 export const ExtraQuotaStatusSchema = z.object({
   extraFeedConfigured: z.boolean(),
   extraFeedUrl: z.string(),
   hasExtraFeedToken: z.boolean(),
   extraFeedError: z.string(),
   extraFeedCount: z.number(),
+  feeds: z.array(ExternalQuotaFeedStatusSchema).default([]),
 });
 export type ExtraQuotaStatus = z.infer<typeof ExtraQuotaStatusSchema>;
 

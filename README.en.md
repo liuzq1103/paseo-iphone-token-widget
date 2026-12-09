@@ -19,8 +19,9 @@ Instead of adding another heavy in-app chart dashboard inside Paseo, this plugin
   - Reads Paseo native usage (`paseo.providers.listUsage()` + `paseo usage ls --refresh --json` for force-refreshes) and strips `@domain` emails.
   - Seamlessly normalizes multi-vendor Paseo UsageSource plugins (such as [`kogekiplay/paseo-magpie`](https://github.com/kogekiplay/paseo-magpie), including Chinese periods `5 小时`/`每周`, per-account cards, and aggregate `总额度` cards), and lets you choose per duplicate card between `Auto`, `Paseo`, `External`, or `Both`.
   - Per-card last-good preservation ensures a transient `fetch failed` error on one provider marks that card stale instead of blanking out existing quota windows.
-- **Optional Read-Only External Quota JSON Feed (Opt-In, Disabled by Default)**:
-  - Configure an optional local or HTTPS read-only JSON quota feed URL (or API index path exposing a same-origin `/quotas` route; use `http://127.0.0.1:<port>/...` on the local host or supply a Bearer token for non-loopback gateways) under **Plugin Settings** to include forwarded accounts. This plugin never stores upstream LLM provider API keys.
+- **Optional Read-Only External Quota JSON Feeds (Multi-Source, Disabled by Default)**:
+  - Add multiple named, individually toggleable external read-only JSON quota feeds (each with its own optional Bearer token and independent test action; local gateways auto-discover same-origin `/quotas`) under **Plugin Settings** to pull forwarded accounts alongside Paseo. This plugin never stores upstream LLM provider API keys.
+- **Compact, Telemetry-Rich Desktop Cards**: Each card displays all quota windows as crisp progress tiles (5h, weekly 7d, model windows), real-time "Active now" session status & model, plus per-provider today and 7-day token totals.
 - **Incremental Local Token Aggregation**: Scans local coding-agent logs (Claude Code, Codex CLI, Antigravity, Pi, OMP) for today totals, rolling 7-day totals, cache hit ratios, trends, and rankings.
 - **Safe Dual-Mode iPhone Connectivity**:
   - **Primary (Direct: Tailscale / LAN / Custom HTTPS)**: Lightweight HTTP JSON server (default port `8792`) with one-time 10-minute `/p/<code>` pairing codes and per-device SHA-256 hashed Bearer tokens. Both Scriptable scripts ship in this repository; `SetupUsageWidget.js` only validates JSON endpoints and writes Keychain configuration (it never downloads or writes executable JavaScript over LAN HTTP).
@@ -35,7 +36,7 @@ If you run a local proxy (e.g., `HTTP_PROXY=http://127.0.0.1:7890`) on Windows, 
 Install directly from GitHub:
 
 ```bash
-paseo plugin add git:liuzq1103/paseo-iphone-token-widget --ref v1.4.1
+paseo plugin add git:liuzq1103/paseo-iphone-token-widget --ref v1.5.0
 ```
 
 Or via npm once published:

@@ -1,12 +1,14 @@
 import os from "node:os";
 import type {
+  CardActivity,
   DisplayOptions,
+  ExternalQuotaFeedStatus,
   ExtraQuotaStatus,
   OverviewPayload,
   RefreshStrategy,
   SubscriptionCard,
 } from "../shared/types";
-import type { WidgetSettings } from "../shared/settings";
+import { resolveEffectiveExtraFeeds, type WidgetSettings } from "../shared/settings";
 import { checkQuotaFeedUrl } from "./network";
 import {
   fetchExternalQuotaFeed,
@@ -15,8 +17,22 @@ import {
   type PaseoServerApi,
   type QuotaFetchResult,
 } from "./quotas";
-import { readJsonFile, writeAtomicJson, type StoredSecrets } from "./state";
+import { readJsonFile, resolveFeedToken, writeAtomicJson, type StoredSecrets } from "./state";
 import { localDayKey, scanLocalTokens, type TokenAggregationResult } from "./tokens";
+
+export interface LiveProviderActivity {
+  runningCount: number;
+  lastActiveAt: string | null;
+  activeModel: string | null;
+}
+
+function hostPortLabel(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).host || rawUrl.slice(0, 28);
+  } catch {
+    return rawUrl.trim().slice(0, 28);
+  }
+}
 
 export const SNAPSHOT_TTL_MS = 60_000;
 const IDLE_AFTER_MS = 10 * 60_000;
@@ -52,6 +68,7 @@ export interface CollectorDeps {
   ) => Promise<QuotaFetchResult>;
   fetchExtraFeed?: (url: string, token?: string, nowMs?: number) => Promise<SubscriptionCard[]>;
   scanTokens?: (cacheFile: string, nowMs: number) => Promise<TokenAggregationResult>;
+  getLiveActivity?: () => Promise<Record<string, LiveProviderActivity>>;
   onUpdated?: (overview: OverviewPayload) => void;
   clock?: () => number;
 }
@@ -124,7 +141,13 @@ export function sanitizeForCloud(overview: OverviewPayload): OverviewPayload {
         : card.vendor;
     const nextId = card.account ? `${card.provider}#${count}` : card.id;
     idMap.set(card.id, nextId);
-    const { availableOrigins: _ao, duplicateKey: _dk, ...restCard } = card;
+    const {
+      availableOrigins: _ao,
+      duplicateKey: _dk,
+      activity: _act,
+      sourceName: _sn,
+      ...restCard
+    } = card;
     return {
       ...restCard,
       id: nextId,
@@ -173,6 +196,8 @@ export class UsageCollector {
   private tokensFailed = false;
   private extraFeedError = "";
   private extraFeedCount = 0;
+  private extraFeedResults = new Map<string, { count: number; error: string }>();
+  private liveActivity: Record<string, LiveProviderActivity> = {};
   private lastAutoRetryAt = 0;
   private pending: Promise<void> | null = null;
   private lastCollectedAt = 0;
@@ -276,13 +301,30 @@ export class UsageCollector {
   extraQuotaStatus(): ExtraQuotaStatus {
     const settings = this.deps.getSettings();
     const secrets = this.deps.getSecrets?.() ?? {};
-    const checkedUrl = checkQuotaFeedUrl(settings.extraQuotaUrl);
+    const effective = resolveEffectiveExtraFeeds(settings);
+    const feeds: ExternalQuotaFeedStatus[] = effective.map((feed) => {
+      const checked = checkQuotaFeedUrl(feed.url);
+      const res = this.extraFeedResults.get(feed.id);
+      const hasToken = Boolean(resolveFeedToken(secrets, feed.id, effective.length === 1));
+      return {
+        id: feed.id,
+        name: feed.name.trim(),
+        url: checked.ok && !checked.empty ? checked.url : feed.url.trim(),
+        enabled: feed.enabled,
+        hasToken,
+        count: res?.count ?? 0,
+        error: res?.error ?? "",
+      };
+    });
+    const firstEnabled = feeds.find((f) => f.enabled && f.url);
     return {
-      extraFeedConfigured: checkedUrl.ok && !checkedUrl.empty,
-      extraFeedUrl: checkedUrl.ok && !checkedUrl.empty ? checkedUrl.url : settings.extraQuotaUrl.trim(),
-      hasExtraFeedToken: Boolean(secrets.extraQuotaToken?.trim()),
+      extraFeedConfigured: Boolean(firstEnabled),
+      extraFeedUrl: firstEnabled?.url || settings.extraQuotaUrl.trim(),
+      hasExtraFeedToken:
+        feeds.some((f) => f.hasToken) || Boolean(secrets.extraQuotaToken?.trim()),
       extraFeedError: this.extraFeedError,
       extraFeedCount: this.extraFeedCount,
+      feeds,
     };
   }
 
@@ -302,15 +344,17 @@ export class UsageCollector {
       const tokenFn =
         this.deps.scanTokens ??
         ((cacheFile, ts) => scanLocalTokens({ cacheFile, nowMs: ts }));
+      const liveFn: () => Promise<Record<string, LiveProviderActivity>> =
+        this.deps.getLiveActivity ?? (async () => ({}));
 
-      const feedCheck = checkQuotaFeedUrl(settings.extraQuotaUrl);
-      const runExtraFeed = async (): Promise<SubscriptionCard[]> => {
-        if (!feedCheck.ok) {
-          this.extraFeedError = feedCheck.error;
-          this.extraFeedCount = 0;
-          return [];
-        }
-        if (feedCheck.empty) {
+      const feeds = resolveEffectiveExtraFeeds(settings);
+      const activeIds = new Set(feeds.map((f) => f.id));
+      for (const existingId of this.extraFeedResults.keys()) {
+        if (!activeIds.has(existingId)) this.extraFeedResults.delete(existingId);
+      }
+
+      const runExtraFeeds = async (): Promise<SubscriptionCard[]> => {
+        if (feeds.length === 0) {
           this.extraFeedError = "";
           this.extraFeedCount = 0;
           return [];
@@ -318,17 +362,59 @@ export class UsageCollector {
         const fn =
           this.deps.fetchExtraFeed ??
           ((u, tok, ts) => fetchExternalQuotaFeed(u, tok, fetch, ts));
-        const cards = await fn(feedCheck.url, secrets.extraQuotaToken, now);
-        this.extraFeedError = "";
-        this.extraFeedCount = cards.length;
-        return cards;
+
+        const results = await Promise.allSettled(
+          feeds.map(async (feed, index) => {
+            if (!feed.enabled || !feed.url.trim()) {
+              this.extraFeedResults.set(feed.id, { count: 0, error: "" });
+              return [] as SubscriptionCard[];
+            }
+            const feedCheck = checkQuotaFeedUrl(feed.url);
+            if (!feedCheck.ok) {
+              throw new Error(feedCheck.error);
+            }
+            if (feedCheck.empty) {
+              this.extraFeedResults.set(feed.id, { count: 0, error: "" });
+              return [] as SubscriptionCard[];
+            }
+            const token = resolveFeedToken(secrets, feed.id, feeds.length === 1);
+            const rawCards = await fn(feedCheck.url, token, now);
+            const sourceLabel = feed.name.trim() || hostPortLabel(feedCheck.url) || `#${index + 1}`;
+            const tagged = rawCards.map((c) => ({ ...c, sourceName: sourceLabel }));
+            this.extraFeedResults.set(feed.id, { count: tagged.length, error: "" });
+            return tagged;
+          }),
+        );
+
+        const combinedCards: SubscriptionCard[] = [];
+        const errors: string[] = [];
+        results.forEach((res, idx) => {
+          const feed = feeds[idx];
+          if (res.status === "fulfilled") {
+            combinedCards.push(...res.value);
+          } else {
+            const msg = res.reason instanceof Error ? res.reason.message : String(res.reason);
+            this.extraFeedResults.set(feed.id, { count: 0, error: msg });
+            const label = feed.name.trim() || hostPortLabel(feed.url) || `#${idx + 1}`;
+            errors.push(`${label}: ${msg}`);
+          }
+        });
+
+        this.extraFeedCount = combinedCards.length;
+        this.extraFeedError = errors.join(" | ");
+        return combinedCards;
       };
 
-      const [quotaRes, tokenRes, extraRes] = await Promise.allSettled([
+      const [quotaRes, tokenRes, extraRes, liveRes] = await Promise.allSettled([
         quotaFn(this.deps.getPaseoApi(), now, { forceRefresh: forceQuotas }),
         tokenFn(this.deps.tokenCacheFile, now),
-        runExtraFeed(),
+        runExtraFeeds(),
+        liveFn(),
       ]);
+
+      if (liveRes.status === "fulfilled" && liveRes.value && typeof liveRes.value === "object") {
+        this.liveActivity = liveRes.value;
+      }
 
       const supplementalCards: SubscriptionCard[] = [];
       if (extraRes.status === "fulfilled") {
@@ -440,17 +526,56 @@ export class UsageCollector {
     const todayDay = localDayKey(now, this.tokens?.timezone);
     const todayOutdated = Boolean(this.tokens && this.tokens.todayDay !== todayDay);
     const todayByProvider = todayOutdated ? {} : this.tokens?.todayByProvider || {};
+    const weekByProvider = this.tokens?.weekByProvider || {};
+    const tokenActivityByProvider = this.tokens?.activityByProvider || {};
 
     return (this.quotas?.cards || []).map((card) => {
       const customName = display.names[card.id]?.trim();
       const label = customName || card.label;
-      const usageEntry = todayByProvider[card.provider] || null;
+      const todayEntry = todayByProvider[card.provider] || null;
+      const weekEntry = weekByProvider[card.provider] || null;
+      const usage =
+        todayEntry || weekEntry
+          ? {
+              today: todayEntry || { totalTokens: 0, requests: 0 },
+              ...(weekEntry ? { week: weekEntry } : {}),
+            }
+          : null;
+
+      const live = this.liveActivity[card.provider];
+      const tokAct = tokenActivityByProvider[card.provider];
+      const liveMs = live?.lastActiveAt ? Date.parse(live.lastActiveAt) : 0;
+      const tokMs = tokAct?.lastActiveAt ? Date.parse(tokAct.lastActiveAt) : 0;
+      const validLiveMs = Number.isFinite(liveMs) ? liveMs : 0;
+      const validTokMs = Number.isFinite(tokMs) ? tokMs : 0;
+      const lastMs = Math.max(validLiveMs, validTokMs);
+      const lastActiveAt = lastMs > 0 ? new Date(lastMs).toISOString() : null;
+      const runningCount = live?.runningCount || 0;
+      const activeModel =
+        runningCount > 0 && live?.activeModel
+          ? live.activeModel
+          : validLiveMs >= validTokMs && live?.activeModel
+            ? live.activeModel
+            : tokAct?.lastModel || live?.activeModel || null;
+      const state: CardActivity["state"] =
+        runningCount > 0 || (lastMs > 0 && now - lastMs <= 5 * 60_000)
+          ? "active"
+          : lastMs > 0 && now - lastMs <= 24 * 60 * 60_000
+            ? "recent"
+            : "idle";
+
       return {
         ...card,
         label,
         stale: card.stale || this.quotasFailed,
-        usage: usageEntry ? { today: usageEntry } : null,
+        usage,
         usageStale: this.tokensFailed || todayOutdated,
+        activity: {
+          state,
+          runningCount,
+          lastActiveAt,
+          activeModel,
+        },
         windows: card.windows.map((w) => ({
           ...w,
           expired: Boolean(w.resetsAt && Date.parse(w.resetsAt) <= now),

@@ -14,6 +14,7 @@ export interface RawTokenTotals {
   reasoningTokens: number;
   requests: number;
   errors: number;
+  lastTimestampMs?: number;
 }
 
 export interface FileTokenSummary {
@@ -24,7 +25,7 @@ export interface FileTokenSummary {
 }
 
 interface TokenCacheFile {
-  version: 1;
+  version: 2;
   files: Record<string, FileTokenSummary>;
 }
 
@@ -35,6 +36,8 @@ export interface TokenAggregationResult {
   today: UsageMetrics;
   week: UsageMetrics;
   todayByProvider: Record<string, { totalTokens: number; requests: number }>;
+  weekByProvider?: Record<string, { totalTokens: number; requests: number }>;
+  activityByProvider?: Record<string, { lastActiveAt: string | null; lastModel: string | null }>;
   trend: TrendPoint[];
   rankings: {
     models: RankingRow[];
@@ -65,6 +68,9 @@ function addTotals(target: RawTokenTotals, delta: Partial<RawTokenTotals>): void
   target.reasoningTokens += Math.max(0, Math.round(delta.reasoningTokens || 0));
   target.requests += Math.max(0, Math.round(delta.requests || 0));
   target.errors += Math.max(0, Math.round(delta.errors || 0));
+  if (typeof delta.lastTimestampMs === "number" && Number.isFinite(delta.lastTimestampMs)) {
+    target.lastTimestampMs = Math.max(target.lastTimestampMs || 0, delta.lastTimestampMs);
+  }
 }
 
 function toUsageMetrics(raw: RawTokenTotals): UsageMetrics {
@@ -141,7 +147,7 @@ function addBucket(
     bucket = emptyTotals();
     buckets[key] = bucket;
   }
-  addTotals(bucket, delta);
+  addTotals(bucket, { ...delta, lastTimestampMs: delta.lastTimestampMs ?? timestampMs });
 }
 
 const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);
@@ -731,9 +737,9 @@ export async function scanLocalTokens(options: ScanOptions = {}): Promise<TokenA
 
   const cache: TokenCacheFile = (options.cacheFile
     ? await readJsonFile<TokenCacheFile>(options.cacheFile)
-    : null) ?? { version: 1, files: {} };
-  if (cache.version !== 1 || typeof cache.files !== "object") {
-    cache.version = 1;
+    : null) ?? { version: 2, files: {} };
+  if (cache.version !== 2 || typeof cache.files !== "object") {
+    cache.version = 2;
     cache.files = {};
   }
 
@@ -824,6 +830,8 @@ export async function scanLocalTokens(options: ScanOptions = {}): Promise<TokenA
   const todayRaw = emptyTotals();
   const weekRaw = emptyTotals();
   const todayByProvider: Record<string, { totalTokens: number; requests: number }> = {};
+  const weekByProvider: Record<string, { totalTokens: number; requests: number }> = {};
+  const activityByProviderMs = new Map<string, { tsMs: number; model: string | null }>();
   const trendMap = new Map<string, { totalTokens: number; requests: number }>(
     weekDays.map((d) => [d.key, { totalTokens: 0, requests: 0 }]),
   );
@@ -851,6 +859,21 @@ export async function scanLocalTokens(options: ScanOptions = {}): Promise<TokenA
     if (total === 0 && raw.requests === 0) continue;
 
     addTotals(weekRaw, raw);
+    const pWeek = weekByProvider[provider] || { totalTokens: 0, requests: 0 };
+    pWeek.totalTokens += total;
+    pWeek.requests += raw.requests;
+    weekByProvider[provider] = pWeek;
+
+    if (typeof raw.lastTimestampMs === "number" && Number.isFinite(raw.lastTimestampMs) && raw.lastTimestampMs > 0) {
+      const prevAct = activityByProviderMs.get(provider);
+      if (!prevAct || raw.lastTimestampMs >= prevAct.tsMs) {
+        activityByProviderMs.set(provider, {
+          tsMs: raw.lastTimestampMs,
+          model: model && model !== "unknown" ? model : prevAct?.model ?? null,
+        });
+      }
+    }
+
     const tEntry = trendMap.get(day);
     if (tEntry) {
       tEntry.totalTokens += total;
@@ -870,6 +893,14 @@ export async function scanLocalTokens(options: ScanOptions = {}): Promise<TokenA
     bumpRank(agentMap, agent.toLowerCase(), agent, total, raw.requests);
   }
 
+  const activityByProvider: Record<string, { lastActiveAt: string | null; lastModel: string | null }> = {};
+  for (const [prov, act] of activityByProviderMs.entries()) {
+    activityByProvider[prov] = {
+      lastActiveAt: new Date(act.tsMs).toISOString(),
+      lastModel: act.model,
+    };
+  }
+
   const topRows = (map: Map<string, { label: string; totalTokens: number; requests: number }>, limit = 8): RankingRow[] =>
     [...map.entries()]
       .map(([id, v]) => ({ id, label: v.label, totalTokens: v.totalTokens, requests: v.requests }))
@@ -883,6 +914,8 @@ export async function scanLocalTokens(options: ScanOptions = {}): Promise<TokenA
     today: toUsageMetrics(todayRaw),
     week: toUsageMetrics(weekRaw),
     todayByProvider,
+    weekByProvider,
+    activityByProvider,
     trend: weekDays.map((d) => {
       const val = trendMap.get(d.key) || { totalTokens: 0, requests: 0 };
       return { date: d.key, label: d.label, totalTokens: val.totalTokens, requests: val.requests };

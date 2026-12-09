@@ -42,12 +42,15 @@ export const setSecretsRpc = defineRpc({
     webhookPushToken: z.string().nullable().optional(),
     webhookPullToken: z.string().nullable().optional(),
     extraQuotaToken: z.string().nullable().optional(),
+    extraQuotaFeedId: z.string().max(32).optional(),
+    removeExtraQuotaFeedId: z.string().max(32).optional(),
   }),
   output: z.object({
     ok: z.boolean(),
     hasPushToken: z.boolean(),
     hasPullToken: z.boolean(),
     hasExtraFeedToken: z.boolean(),
+    feedTokenIds: z.array(z.string()).optional(),
   }),
 });
 
@@ -55,6 +58,7 @@ export const testConnectionRpc = defineRpc({
   name: "widget.test",
   input: z.object({
     target: z.enum(["direct", "cloud-push", "cloud-pull", "extra-quota"]),
+    feedId: z.string().max(32).optional(),
   }),
   output: z.object({
     ok: z.boolean(),

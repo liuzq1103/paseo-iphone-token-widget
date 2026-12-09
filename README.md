@@ -16,8 +16,9 @@
   - 优先读取 Paseo 守护进程配额，点右上角「刷新」强制调用 `paseo usage ls --refresh --json` 重新向各厂商拉取。
   - 原生兼容 [`kogekiplay/paseo-magpie`](https://github.com/kogekiplay/paseo-magpie) 等多供应商 Paseo UsageSource 插件输出的中文时段（`5 小时` / `7 天` / `每周`）与多账号 / 聚合卡（如 `Zhipu GLM`、`ChatGPT · alice`、`ChatGPT · 总额度`），并支持对 Paseo 与外部源重复出现的同账号卡片单独切换「自动 / Paseo / 外部源 / 都保留」。
   - 当某个订阅临时报错（例如 `fetch failed`）时，自动保留该卡片最近一次有效的配额窗口并标灰「上次缓存」，避免手机桌面突然变白。
-- **可选外部只读配额 JSON 源（默认关闭）**：
-  - 如暂未安装多供应商 Paseo UsageSource 插件，也可在「插件设置 → 外部配额 JSON 源」填入只读配额接口或含 `/quotas` 目录的本地 API 根路径（本机优先使用 `http://127.0.0.1:<端口>/v1`，若填非本机 IP 遇 401 可填写 Bearer Token）。本插件不存储任何上游厂商的私密 API Key。
+- **可选外部只读配额 JSON 源（支持多源并行接入，默认关闭）**：
+  - 在 **「插件设置 → 外部配额 JSON 源」** 支持添加多个自定义名称、可单独启停的只读配额源，并各自保存 Bearer Token（本机优先使用 `http://127.0.0.1:<端口>/v1`，支持自动发现同源 `/quotas` 接口）。本插件不存储任何上游厂商的私密 API Key。
+- **信息丰富的桌面订阅卡片**：每张卡片紧凑展示所有配额窗口进度条（如 5 小时、每周 7d、`Gemini`、`Claude & GPT` 额度）、当前是否正在运行（含实时活跃模型）以及今日 / 近 7 日 Token 用量。
 - **本地真实 Token 增量统计**：增量扫描 Claude Code、Codex CLI、Antigravity、Pi 与 OMP 本地会话日志，输出今日 / 近 7 日 Token 总量、缓存命中率与模型排行。
 - **安全的 iPhone 双模式连接（兼顾有/无 Tailscale 用户）**：
   - **主模式 · Tailscale / 局域网 / 自定义 HTTPS 直连**：默认端口 `8792`，10 分钟一次性扫码配对链路 `/p/<code>` + 按设备 SHA-256 隔离的只读 Bearer 令牌。两个 Scriptable 脚本均随插件源码直接分发，`SetupUsageWidget.js` 仅验证 JSON 与写入 Keychain，**绝不经局域网明文 HTTP 下载可执行脚本**。
@@ -40,7 +41,7 @@
 通过 Git 安装指定版本（推荐）：
 
 ```bash
-paseo plugin add git:liuzq1103/paseo-iphone-token-widget --ref v1.4.1
+paseo plugin add git:liuzq1103/paseo-iphone-token-widget --ref v1.5.0
 ```
 
 若已发布至 npm（包名 `paseo-iphone-token-widget`），也可通过 npm 安装：

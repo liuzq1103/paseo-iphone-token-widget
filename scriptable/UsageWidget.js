@@ -257,12 +257,12 @@ if (settings) {
   }
 }
 
-function text(parent, value, size, color, weight) {
+function text(parent, value, size, color, weight, minScale) {
   const element = parent.addText(String(value));
   element.font = weight === "medium" ? Font.mediumSystemFont(size) : Font.systemFont(size);
   element.textColor = color || colors.text;
   element.lineLimit = 1;
-  element.minimumScaleFactor = family === "small" ? 0.7 : 0.9;
+  element.minimumScaleFactor = minScale != null ? minScale : (family === "small" ? 0.7 : 0.85);
   return element;
 }
 
@@ -304,13 +304,13 @@ function nameWidth(value) {
   ), 0);
 }
 
-const NUMBER_WIDTH = nameWidth("100%");
+const NUMBER_WIDTH = 2.95;
 const NUMBER_GAP = 2;
 const NUMBER_FIT = 2;
 
-function valueSize(width, wordSize, wanted) {
-  const room = width - wordSize - NUMBER_GAP - NUMBER_FIT;
-  return Math.max(12, Math.min(wanted, Math.floor(room / NUMBER_WIDTH)));
+function valueSize(width, wordSize, wanted, reserved = 0) {
+  const room = width - wordSize - NUMBER_GAP - NUMBER_FIT - reserved;
+  return Math.max(11, Math.min(wanted, Math.floor(room / NUMBER_WIDTH)));
 }
 
 const minimumScale = family === "small" ? 0.7 : 0.9;
@@ -326,6 +326,12 @@ function shortenName(label, size, width) {
   let keep = label.length;
   while (keep > 1 && nameWidth(label.slice(0, keep) + "…") * size * minimumScale > width) keep--;
   return label.slice(0, keep) + "…";
+}
+
+function fitLabelWithSuffix(label, suffix, size, width) {
+  const suffixW = Math.ceil(nameWidth(suffix) * size * 1.05) + 2;
+  const maxLabelW = Math.max(12, width - suffixW);
+  return shortenName(String(label), size, maxLabelW) + String(suffix);
 }
 
 function denseMediumStyle(frame) {
@@ -415,6 +421,39 @@ function windowUnit(label) {
 
 function windowLabel(win) {
   return windowUnit(win.label);
+}
+
+function pureWindowPeriod(label) {
+  const t = String(label || "");
+  if (/\b5\s*(?:hours?|hrs?|h)\b/i.test(t) || /5\s*小时/.test(t)) return "5h";
+  if (/\b7\s*(?:days?|d)\b|\bweek(?:ly)?\b/i.test(t) || /7\s*天|每周/.test(t)) return "7d";
+  if (/\b24\s*h\b|\bdaily\b/i.test(t) || /24\s*小时|每日/.test(t)) return "24h";
+  if (/\b30\s*d\b|\bmonth(?:ly)?\b/i.test(t) || /30\s*天|每月/.test(t)) return "30d";
+  const hours = /(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)\b/i.exec(t);
+  if (hours) return hours[1] + "h";
+  const days = /(\d+(?:\.\d+)?)\s*(?:days?|d)\b/i.exec(t);
+  if (days) return days[1] + "d";
+  return "";
+}
+
+function compactWindowLabel(win, tight) {
+  const normalized = windowLabel(win);
+  if (!tight) return normalized;
+  const period = pureWindowPeriod(normalized) || pureWindowPeriod(win && win.label);
+  if (/^gemini\b/i.test(normalized)) return period ? "G " + period : "G";
+  if (/^(?:claude\s+and\s+gpt|3p)\b/i.test(normalized)) return period ? "3P " + period : "3P";
+  if (/^claude\b/i.test(normalized)) return period ? "C " + period : "C";
+  if (/^sonnet\b/i.test(normalized)) return period ? "S " + period : "S";
+  if (/^opus\b/i.test(normalized)) return period ? "O " + period : "O";
+  if (/^video\b/i.test(normalized)) return period ? "Vid " + period : "Vid";
+  if (period) {
+    const scope = normalized.replace(/\s+\S+$/, "").trim();
+    if (scope && scope !== normalized && scope.length > 4) {
+      return scope.slice(0, 3) + " " + period;
+    }
+    return normalized;
+  }
+  return normalized;
 }
 
 function clock(val) {
@@ -555,16 +594,46 @@ function subscriptionGrid(parent, cards, sharedWindow) {
 
       column.addSpacer(style.titleGap);
       const wordSize = large ? 12 : 9;
-      const numberSize = valueSize(cellWidth, wordSize, style.value);
-      const valueRow = line(column, numberSize, cellWidth);
-      valueRow.centerAlignContent();
-      text(valueRow, direction(), wordSize, colors.muted);
-      valueRow.addSpacer(NUMBER_GAP);
-      text(valueRow, percent(primary), numberSize, accent(primary), "medium");
       if (!large && dense && !sharedWindow) {
-        valueRow.addSpacer();
-        text(valueRow, windowLabel(primary), style.reset, colors.muted);
+        const tagSize = Math.min(style.reset, 8);
+        const maxTagW = Math.floor(cellWidth * 0.34);
+        let tag = compactWindowLabel(primary, true);
+        if (nameWidth(tag) * tagSize > maxTagW) {
+          tag = pureWindowPeriod(primary.label) || tag;
+          tag = shortenName(tag, tagSize, maxTagW);
+        }
+        let tagReserved = tag ? Math.ceil(nameWidth(tag) * tagSize) + 4 : 0;
+        let numberSize = valueSize(cellWidth, wordSize, style.value, tagReserved);
+        if (numberSize < 14) {
+          const shortPeriod = pureWindowPeriod(primary.label);
+          if (shortPeriod && shortPeriod.length < tag.length) {
+            tag = shortPeriod;
+            tagReserved = Math.ceil(nameWidth(tag) * tagSize) + 4;
+            numberSize = valueSize(cellWidth, wordSize, style.value, tagReserved);
+          }
+          if (numberSize < 14) {
+            tag = "";
+            numberSize = valueSize(cellWidth, wordSize, style.value, 0);
+          }
+        }
+        const valueRow = line(column, numberSize, cellWidth);
+        valueRow.centerAlignContent();
+        text(valueRow, direction(), wordSize, colors.muted);
+        valueRow.addSpacer(NUMBER_GAP);
+        text(valueRow, percent(primary), numberSize, accent(primary), "medium", 0.68);
+        if (tag) {
+          valueRow.addSpacer();
+          text(valueRow, tag, tagSize, colors.muted, null, 0.75);
+        } else {
+          atLeft(valueRow);
+        }
       } else {
+        const numberSize = valueSize(cellWidth, wordSize, style.value, 0);
+        const valueRow = line(column, numberSize, cellWidth);
+        valueRow.centerAlignContent();
+        text(valueRow, direction(), wordSize, colors.muted);
+        valueRow.addSpacer(NUMBER_GAP);
+        text(valueRow, percent(primary), numberSize, accent(primary), "medium", 0.68);
         atLeft(valueRow);
       }
 
@@ -579,17 +648,19 @@ function subscriptionGrid(parent, cards, sharedWindow) {
         }
         if (secondary) {
           column.addSpacer(dense ? 2 : 3);
-          text(column, windowLabel(secondary) + (showUsed ? " 用 " : " 剩 ") + percent(secondary), style.secondary, accent(secondary));
+          const secLine = fitLabelWithSuffix(windowLabel(secondary), (showUsed ? " 用 " : " 剩 ") + percent(secondary), style.secondary, cellWidth);
+          text(column, secLine, style.secondary, accent(secondary), null, 0.78);
         }
       } else if (!dense) {
         column.addSpacer(style.resetGap);
         const size = Math.min(style.reset, cellWidth < 64 ? 8 : 9);
-        const first = (sharedWindow ? "" : windowLabel(primary) + " · ") + shortReset(primary);
+        const first = (sharedWindow ? "" : compactWindowLabel(primary, true) + " · ") + shortReset(primary);
         text(column, shortenName(first, size, cellWidth), size, colors.muted);
         if (secondary && style.secondary) {
           column.addSpacer(1);
-          const weekly = windowLabel(secondary) + " " + percent(secondary);
-          text(column, shortenName(weekly, style.secondary, cellWidth), style.secondary, accent(secondary));
+          const secLabel = compactWindowLabel(secondary, true);
+          const weekly = fitLabelWithSuffix(secLabel, " " + percent(secondary), style.secondary, cellWidth);
+          text(column, weekly, style.secondary, accent(secondary), null, 0.75);
         }
       }
     }
