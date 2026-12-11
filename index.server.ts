@@ -607,7 +607,7 @@ export default function contribute(server: PluginServerContext) {
           return {
             ok: true,
             latencyMs: Date.now() - startedAt,
-            detail: `${probeUrl} -> ${json.service || "ok"} (v${json.version || "1.5.0"})`,
+            detail: `${probeUrl} -> ${json.service || "ok"} (v${json.version || "1.5.1"})`,
           };
         } finally {
           clearTimeout(timer);

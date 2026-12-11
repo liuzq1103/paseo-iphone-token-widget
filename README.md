@@ -41,7 +41,7 @@
 通过 Git 安装指定版本（推荐）：
 
 ```bash
-paseo plugin add git:liuzq1103/paseo-iphone-token-widget --ref v1.5.0
+paseo plugin add git:liuzq1103/paseo-iphone-token-widget --ref v1.5.1
 ```
 
 若已发布至 npm（包名 `paseo-iphone-token-widget`），也可通过 npm 安装：

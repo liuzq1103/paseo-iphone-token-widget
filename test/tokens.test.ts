@@ -229,3 +229,169 @@ test("parseAntigravityDb handles missing database cleanly without throwing", asy
   );
   assert.deepEqual(result, {});
 });
+
+// Minimal protobuf writer for the handful of fields the Antigravity blobs use.
+const pbVarint = (value: number): number[] => {
+  const out: number[] = [];
+  let n = value;
+  do {
+    let byte = n % 128;
+    n = Math.floor(n / 128);
+    if (n > 0) byte |= 0x80;
+    out.push(byte);
+  } while (n > 0);
+  return out;
+};
+const pbUint = (field: number, value: number): number[] => [...pbVarint(field * 8), ...pbVarint(value)];
+const pbBytes = (field: number, value: ArrayLike<number>): number[] => [
+  ...pbVarint(field * 8 + 2),
+  ...pbVarint(value.length),
+  ...Array.from(value),
+];
+const pbText = (field: number, value: string): number[] => pbBytes(field, Buffer.from(value, "utf8"));
+const pbTs = (field: number, ms: number): number[] =>
+  pbBytes(field, [...pbUint(1, Math.floor(ms / 1000)), ...pbUint(2, (ms % 1000) * 1_000_000)]);
+const pbUsage = (u: { id: string; input: number; cacheRead: number; output: number; reasoning: number }): number[] => [
+  ...pbUint(2, u.input),
+  ...pbUint(3, u.output),
+  ...pbUint(5, u.cacheRead),
+  ...pbUint(9, u.reasoning),
+  ...pbText(11, u.id),
+];
+
+test("parseAntigravityDb reads the current gen_metadata / steps layout and dedupes repeated usage", async (t) => {
+  let DatabaseSync: typeof import("node:sqlite").DatabaseSync;
+  try {
+    ({ DatabaseSync } = await import("node:sqlite"));
+  } catch {
+    t.skip("node:sqlite unavailable");
+    return;
+  }
+  const dir = await mkdtemp(path.join(os.tmpdir(), "paseo-tok-ag-"));
+  try {
+    const dbPath = path.join(dir, "conv.db");
+    const db = new DatabaseSync(dbPath);
+    db.exec(
+      "CREATE TABLE gen_metadata (idx integer, data blob, size integer NOT NULL DEFAULT 0, PRIMARY KEY (idx));" +
+        "CREATE TABLE steps (idx integer, step_type integer NOT NULL DEFAULT 0, metadata blob," +
+        " PRIMARY KEY (idx));" +
+        "CREATE TABLE trajectory_metadata_blob (id text DEFAULT 'main', data blob, PRIMARY KEY (id));",
+    );
+    const stepTs = Date.parse("2026-12-06T10:00:00.000Z");
+    const trajTs = Date.parse("2026-12-05T08:00:00.000Z");
+    db.prepare("INSERT INTO trajectory_metadata_blob (id, data) VALUES (?, ?)").run(
+      "main",
+      Buffer.from(pbTs(2, trajTs)),
+    );
+    // Generator row: model name at field 19, usage at field 4, retry copy at field 17.
+    const genData = (usage: number[]): number[] => [
+      ...pbUint(3, 1532),
+      ...pbBytes(4, usage),
+      ...pbBytes(17, pbBytes(2, usage)),
+      ...pbText(19, "gemini-4-neon"),
+      ...pbText(21, "Neon"),
+    ];
+    const usageA = pbUsage({ id: "u-1", input: 1000, cacheRead: 5000, output: 300, reasoning: 100 });
+    const usageB = pbUsage({ id: "u-2", input: 200, cacheRead: 0, output: 50, reasoning: 0 });
+    const genRow = (id: string, usage: number[]): number[] => [...pbBytes(1, genData(usage)), ...pbText(4, id)];
+    db.prepare("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)").run(0, Buffer.from(genRow("gen-1", usageA)));
+    db.prepare("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)").run(1, Buffer.from(genRow("gen-2", usageB)));
+    // The step repeats usage A and carries the real per-step timestamp.
+    const stepRow = [
+      ...pbTs(8, stepTs),
+      ...pbBytes(9, usageA),
+      ...pbText(12, "gen-1"),
+      ...pbUint(11, 1532),
+    ];
+    db.prepare("INSERT INTO steps (idx, metadata) VALUES (?, ?)").run(0, Buffer.from(stepRow));
+    db.close();
+
+    const buckets = await parseAntigravityDb(dbPath, Date.parse("2026-12-01T00:00:00.000Z"), 0, "UTC");
+    const stepBucket = buckets["2026-12-06\nantigravity\nAntigravity\ngemini-4-neon"];
+    assert.ok(stepBucket, "step usage is bucketed at its own timestamp");
+    assert.equal(stepBucket.requests, 1);
+    assert.equal(stepBucket.inputTokens, 1000);
+    assert.equal(stepBucket.cacheReadTokens, 5000);
+    assert.equal(stepBucket.outputTokens, 300);
+    assert.equal(stepBucket.reasoningTokens, 100);
+    // Usage B has no step, so it falls back to the trajectory timestamp.
+    const genBucket = buckets["2026-12-05\nantigravity\nAntigravity\ngemini-4-neon"];
+    assert.ok(genBucket, "generator-only usage is bucketed at the trajectory timestamp");
+    assert.equal(genBucket.requests, 1);
+    assert.equal(genBucket.inputTokens, 200);
+    assert.equal(genBucket.outputTokens, 50);
+    assert.equal(Object.keys(buckets).length, 2);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("scanLocalTokens counts Codex archived sessions and zstd-compressed rollouts", async (t) => {
+  const zlib = (await import("node:zlib")) as unknown as {
+    zstdCompressSync?: (buf: Buffer) => Buffer;
+  };
+  const hasZstd = typeof zlib.zstdCompressSync === "function";
+  if (!hasZstd) t.diagnostic("zstd unavailable: compressed rollout not exercised");
+
+  const root = await mkdtemp(path.join(os.tmpdir(), "paseo-tok-codex-scan-"));
+  try {
+    const sessionsDir = path.join(root, ".codex", "sessions", "2026", "12", "06");
+    const archivedDir = path.join(root, ".codex", "archived_sessions");
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(archivedDir, { recursive: true });
+
+    const rollout = (model: string, ts: string, input: number): string =>
+      [
+        JSON.stringify({ type: "turn_context", payload: { model } }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: ts,
+          payload: {
+            type: "token_count",
+            info: {
+              total_token_usage: {
+                input_tokens: input,
+                cached_input_tokens: 0,
+                output_tokens: 10,
+                reasoning_output_tokens: 0,
+                total_tokens: input + 10,
+              },
+            },
+          },
+        }),
+      ].join("\n");
+
+    await writeFile(
+      path.join(sessionsDir, "live.jsonl"),
+      rollout("gpt-5.3-codex", "2026-12-06T09:00:00.000Z", 100),
+      "utf8",
+    );
+    await writeFile(
+      path.join(archivedDir, "archived.jsonl"),
+      rollout("gpt-5.3-codex", "2026-12-05T09:00:00.000Z", 300),
+      "utf8",
+    );
+    if (hasZstd) {
+      await writeFile(
+        path.join(archivedDir, "archived.jsonl.zst"),
+        zlib.zstdCompressSync!(Buffer.from(rollout("gpt-5.3-codex", "2026-12-04T09:00:00.000Z", 600), "utf8")),
+      );
+    }
+
+    const summary = await scanLocalTokens({
+      home: root,
+      env: {},
+      nowMs: Date.parse("2026-12-06T12:00:00.000Z"),
+      timeZone: "UTC",
+      cacheFile: path.join(root, "token-cache.json"),
+    });
+
+    // Each rollout counts its input plus the 10 output tokens: 110 + 310 (+ 610).
+    assert.equal(summary.scannedFiles, hasZstd ? 3 : 2);
+    assert.equal(summary.week.totalTokens, hasZstd ? 1030 : 420);
+    assert.equal(summary.weekByProvider?.codex.totalTokens, hasZstd ? 1030 : 420);
+    assert.equal(summary.week.requests, hasZstd ? 3 : 2);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

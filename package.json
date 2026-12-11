@@ -1,6 +1,6 @@
 {
   "name": "paseo-iphone-token-widget",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "Pair iPhone Scriptable home screen widgets with Paseo subscription quotas and local token usage via Tailscale, LAN, or optional cloud snapshots.",
   "author": "liuzq1103",
   "homepage": "https://github.com/liuzq1103/paseo-iphone-token-widget#readme",

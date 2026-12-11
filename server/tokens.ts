@@ -25,7 +25,7 @@ export interface FileTokenSummary {
 }
 
 interface TokenCacheFile {
-  version: 2;
+  version: 3;
   files: Record<string, FileTokenSummary>;
 }
 
@@ -49,6 +49,9 @@ export interface TokenAggregationResult {
 
 const MAX_AGE_DAYS = 8;
 const CACHE_LIMIT = 4000;
+// Bumped when a parser changes what it extracts, so stale per-file buckets
+// (for example Antigravity databases that used to parse to nothing) are redone.
+const CACHE_VERSION = 3;
 
 const emptyTotals = (): RawTokenTotals => ({
   inputTokens: 0,
@@ -290,6 +293,20 @@ function readCodexUsage(raw: unknown): CodexUsage | null {
 }
 
 /**
+ * Opens a session log for line-by-line reading. Zstandard-compressed logs
+ * (`.jsonl.zst`, which Codex writes for older rollouts) are decompressed on the
+ * fly; they are skipped when the running Node build has no zstd support.
+ */
+async function openJsonlStream(filePath: string): Promise<(NodeJS.ReadableStream & { destroy?: () => void }) | null> {
+  if (!filePath.endsWith(".zst")) return createReadStream(filePath, { encoding: "utf8" });
+  const zlib = (await import("node:zlib")) as unknown as {
+    createZstdDecompress?: () => NodeJS.ReadWriteStream;
+  };
+  if (typeof zlib.createZstdDecompress !== "function") return null;
+  return createReadStream(filePath).pipe(zlib.createZstdDecompress());
+}
+
+/**
  * Parses a Codex CLI JSONL session file, handling `turn_context` model tracking
  * and deduplicating repeated cumulative `token_count` snapshots.
  */
@@ -303,7 +320,8 @@ export async function parseCodexJsonlFile(
   let lastTotalSig = "";
   let prevTotal: CodexUsage | null = null;
 
-  const stream = createReadStream(filePath, { encoding: "utf8" });
+  const stream = await openJsonlStream(filePath);
+  if (!stream) return buckets;
   const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
   try {
     for await (const line of rl) {
@@ -390,7 +408,7 @@ export async function parseCodexJsonlFile(
     }
   } finally {
     rl.close();
-    stream.destroy();
+    stream.destroy?.();
   }
   return buckets;
 }
@@ -556,7 +574,11 @@ export async function parseAntigravityDb(
         (r) => r.name,
       ),
     );
-    if (!tables.has("generator_metadata") && !tables.has("step_metadata")) return buckets;
+    // Legacy layout: generator_metadata / step_metadata, both with a `data` column.
+    // Current layout: gen_metadata with `data`, steps with `metadata`.
+    const hasGenerator = tables.has("gen_metadata") || tables.has("generator_metadata");
+    const hasSteps = tables.has("steps") || tables.has("step_metadata");
+    if (!hasGenerator && !hasSteps) return buckets;
 
     let trajectoryTs: number | null = null;
     if (tables.has("trajectory_metadata_blob")) {
@@ -567,70 +589,142 @@ export async function parseAntigravityDb(
       }
     }
 
-    const seenUsageKeys = new Set<string>();
-    const readRows = (table: string, step: boolean) => {
-      if (!tables.has(table)) return;
-      const rows = db!.prepare(`SELECT data FROM ${table}`).all() as Array<{ data: unknown }>;
-      for (const [idx, row] of rows.entries()) {
-        if (!(row.data instanceof Uint8Array)) continue;
-        const root = decodeProtoFields(row.data);
-        const data = step ? root : protoNested(root, 1);
-        const modelScope = step ? protoNested(data, 24) : data;
-        const usageBytes = protoBytes(data, step ? 9 : 4);
-        const usages = usageBytes ? [decodeProtoFields(usageBytes)] : [];
-        for (const retry of data.get(step ? 28 : 17) ?? []) {
-          if (retry instanceof Uint8Array) {
-            const retryUsage = protoBytes(decodeProtoFields(retry), 2);
-            if (retryUsage) usages.push(decodeProtoFields(retryUsage));
-          }
-        }
-        const ts =
-          (step
-            ? protoTs(protoNested(data, 8)) ?? protoTs(protoNested(data, 1))
-            : protoTs(protoNested(protoNested(data, 9), 4))) ??
-          trajectoryTs ??
-          fallbackMs;
-        if (ts < cutoffMs) continue;
-
-        const name1 = protoText(modelScope, step ? 12 : 19);
-        const name2 = protoText(modelScope, step ? 8 : 21);
-        const modelId = protoNum(modelScope, step ? 1 : 3);
-        const rawName = name1 || name2 || ANTIGRAVITY_MODELS[modelId] || "gemini-antigravity";
-
-        for (const [uIdx, u] of usages.entries()) {
-          const dedupeId = protoText(u, 11) || protoText(u, 12) || protoText(u, 7) || `${table}:${idx}:${uIdx}`;
-          if (seenUsageKeys.has(dedupeId)) continue;
-          seenUsageKeys.add(dedupeId);
-
-          const inputTokens = protoNum(u, 2);
-          const cacheReadTokens = protoNum(u, 5);
-          const cacheWriteTokens = protoNum(u, 4);
-          const outputTokens = Math.max(protoNum(u, 3), protoNum(u, 9) + protoNum(u, 10));
-          const reasoningTokens = Math.min(outputTokens, protoNum(u, 9));
-          if (inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens === 0) continue;
-
-          addBucket(
-            buckets,
-            ts,
-            inferProviderFamilyFromModel(rawName, "antigravity"),
-            "Antigravity",
-            rawName,
-            {
-              inputTokens,
-              cacheReadTokens,
-              cacheWriteTokens,
-              outputTokens,
-              reasoningTokens,
-              requests: 1,
-            },
-            timeZone,
-          );
-        }
+    // Table and column names are fixed literals, never user input.
+    const selectBlobRows = (table: string, column: string): Array<{ data: unknown }> => {
+      if (!tables.has(table)) return [];
+      try {
+        return db!.prepare(`SELECT ${column} AS data FROM ${table}`).all() as Array<{ data: unknown }>;
+      } catch {
+        return [];
       }
     };
 
-    readRows("step_metadata", true);
-    readRows("generator_metadata", false);
+    const seenUsageKeys = new Set<string>();
+    const modelByGenerator = new Map<string, string>();
+    const tsByGenerator = new Map<string, number>();
+    const tsByUsage = new Map<string, number>();
+
+    const usageKey = (u: ProtoFields): string => protoText(u, 11) || protoText(u, 12) || protoText(u, 7);
+
+    const recordUsage = (u: ProtoFields, ts: number, rawName: string, fallbackKey: string): void => {
+      if (ts < cutoffMs) return;
+      const dedupeId = usageKey(u) || fallbackKey;
+      if (seenUsageKeys.has(dedupeId)) return;
+      seenUsageKeys.add(dedupeId);
+
+      const inputTokens = protoNum(u, 2);
+      const cacheReadTokens = protoNum(u, 5);
+      const cacheWriteTokens = protoNum(u, 4);
+      const outputTokens = Math.max(protoNum(u, 3), protoNum(u, 9) + protoNum(u, 10));
+      const reasoningTokens = Math.min(outputTokens, protoNum(u, 9));
+      if (inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens === 0) return;
+
+      addBucket(
+        buckets,
+        ts,
+        inferProviderFamilyFromModel(rawName, "antigravity"),
+        "Antigravity",
+        rawName,
+        {
+          inputTokens,
+          cacheReadTokens,
+          cacheWriteTokens,
+          outputTokens,
+          reasoningTokens,
+          requests: 1,
+        },
+        timeZone,
+      );
+    };
+
+    const generatorRows: Array<{ id: string; data: ProtoFields; fallbackKey: string }> = [];
+    for (const table of ["gen_metadata", "generator_metadata"]) {
+      const rows = selectBlobRows(table, "data");
+      for (const [idx, row] of rows.entries()) {
+        if (!(row.data instanceof Uint8Array)) continue;
+        const root = decodeProtoFields(row.data);
+        const data = protoNested(root, 1);
+        const id = protoText(root, 4);
+        const name = protoText(data, 19) || protoText(data, 21);
+        if (id && name) modelByGenerator.set(id, name);
+        generatorRows.push({ id, data, fallbackKey: `${table}:${idx}` });
+      }
+    }
+
+    // Steps carry per-step timestamps, so they are read first: they give the
+    // generator rows that repeat the same usage an exact time and model name.
+    for (const table of ["steps", "step_metadata"]) {
+      const rows = selectBlobRows(table, table === "steps" ? "metadata" : "data");
+      for (const [idx, row] of rows.entries()) {
+        if (!(row.data instanceof Uint8Array)) continue;
+        const data = decodeProtoFields(row.data);
+        const usageBytes = protoBytes(data, 9);
+        const retries = (data.get(28) ?? []).filter((r): r is Uint8Array => r instanceof Uint8Array);
+        if (!usageBytes && retries.length === 0) continue;
+
+        const ts =
+          protoTs(protoNested(data, 8)) ??
+          protoTs(protoNested(data, 32)) ??
+          protoTs(protoNested(data, 1)) ??
+          trajectoryTs ??
+          fallbackMs;
+        const generatorId = protoText(data, 12);
+        const modelScope = protoNested(data, 24);
+        const scopeName = protoText(modelScope, 12) || protoText(modelScope, 8);
+        const generatorName = generatorId ? modelByGenerator.get(generatorId) || "" : "";
+        const scopeModel = ANTIGRAVITY_MODELS[protoNum(modelScope, 1)] || "";
+
+        const usages: ProtoFields[] = [];
+        if (usageBytes) usages.push(decodeProtoFields(usageBytes));
+        for (const retry of retries) {
+          const retryUsage = protoBytes(decodeProtoFields(retry), 2);
+          if (retryUsage) usages.push(decodeProtoFields(retryUsage));
+        }
+        for (const [uIdx, u] of usages.entries()) {
+          const id = usageKey(u);
+          if (id) {
+            tsByUsage.set(id, ts);
+            if (generatorId) tsByGenerator.set(generatorId, Math.max(tsByGenerator.get(generatorId) ?? 0, ts));
+          }
+          const rawName =
+            scopeName ||
+            generatorName ||
+            scopeModel ||
+            ANTIGRAVITY_MODELS[protoNum(u, 1)] ||
+            "gemini-antigravity";
+          recordUsage(u, ts, rawName, `${table}:${idx}:${uIdx}`);
+        }
+      }
+    }
+
+    for (const { id, data, fallbackKey } of generatorRows) {
+      const usages: ProtoFields[] = [];
+      const usageBytes = protoBytes(data, 4);
+      if (usageBytes) usages.push(decodeProtoFields(usageBytes));
+      for (const retry of data.get(17) ?? []) {
+        if (retry instanceof Uint8Array) {
+          const retryUsage = protoBytes(decodeProtoFields(retry), 2);
+          if (retryUsage) usages.push(decodeProtoFields(retryUsage));
+        }
+      }
+      if (usages.length === 0) continue;
+
+      const rawName =
+        protoText(data, 19) ||
+        protoText(data, 21) ||
+        (id ? modelByGenerator.get(id) || "" : "") ||
+        ANTIGRAVITY_MODELS[protoNum(data, 3)] ||
+        "gemini-antigravity";
+      const ownTs = protoTs(protoNested(protoNested(data, 9), 4)) ?? trajectoryTs ?? fallbackMs;
+      for (const [uIdx, u] of usages.entries()) {
+        const usageId = usageKey(u);
+        const ts =
+          (usageId ? tsByUsage.get(usageId) : undefined) ??
+          (id ? tsByGenerator.get(id) : undefined) ??
+          ownTs;
+        recordUsage(u, ts, rawName, `${fallbackKey}:${uIdx}`);
+      }
+    }
   } catch {
     // Ignore busy/non-conversation DB files safely
   } finally {
@@ -641,7 +735,12 @@ export async function parseAntigravityDb(
   return buckets;
 }
 
-async function collectFiles(rootDir: string, ext: string, cutoffMs: number): Promise<Array<{ path: string; mtimeMs: number; size: number }>> {
+async function collectFiles(
+  rootDir: string,
+  ext: string | string[],
+  cutoffMs: number,
+): Promise<Array<{ path: string; mtimeMs: number; size: number }>> {
+  const exts = Array.isArray(ext) ? ext : [ext];
   const out: Array<{ path: string; mtimeMs: number; size: number }> = [];
   async function walk(dir: string, depth: number): Promise<void> {
     if (depth > 6) return;
@@ -655,7 +754,7 @@ async function collectFiles(rootDir: string, ext: string, cutoffMs: number): Pro
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         await walk(full, depth + 1);
-      } else if (entry.isFile() && entry.name.endsWith(ext)) {
+      } else if (entry.isFile() && exts.some((e) => entry.name.endsWith(e))) {
         try {
           const s = await stat(full);
           if (s.mtimeMs >= cutoffMs) {
@@ -692,14 +791,19 @@ async function discoverCandidateRoots(
     }
   } catch {}
 
+  // Archived rollouts keep their token counts, so they are scanned alongside
+  // the live sessions.
+  const codexHome = env.CODEX_HOME?.trim();
   const codexDirs = [
-    ...(env.CODEX_HOME?.trim() ? [path.join(env.CODEX_HOME.trim(), "sessions")] : []),
+    ...(codexHome ? [path.join(codexHome, "sessions"), path.join(codexHome, "archived_sessions")] : []),
     path.join(home, ".codex", "sessions"),
+    path.join(home, ".codex", "archived_sessions"),
   ];
 
   const agDirs = [
     ...(env.ANTIGRAVITY_HOME?.trim() ? [path.join(env.ANTIGRAVITY_HOME.trim(), "conversations")] : []),
     path.join(home, ".gemini", "antigravity-cli", "conversations"),
+    path.join(home, ".gemini", "antigravity", "conversations"),
     path.join(home, ".antigravity", "conversations"),
   ];
 
@@ -737,9 +841,9 @@ export async function scanLocalTokens(options: ScanOptions = {}): Promise<TokenA
 
   const cache: TokenCacheFile = (options.cacheFile
     ? await readJsonFile<TokenCacheFile>(options.cacheFile)
-    : null) ?? { version: 2, files: {} };
-  if (cache.version !== 2 || typeof cache.files !== "object") {
-    cache.version = 2;
+    : null) ?? { version: CACHE_VERSION, files: {} };
+  if (cache.version !== CACHE_VERSION || typeof cache.files !== "object") {
+    cache.version = CACHE_VERSION;
     cache.files = {};
   }
 
@@ -757,7 +861,7 @@ export async function scanLocalTokens(options: ScanOptions = {}): Promise<TokenA
   }
   for (const dir of roots.codexDirs) {
     sources.push({
-      files: await collectFiles(dir, ".jsonl", cutoffMs),
+      files: await collectFiles(dir, [".jsonl", ".jsonl.zst"], cutoffMs),
       parse: (f) => parseCodexJsonlFile(f.path, cutoffMs, timeZone),
     });
   }
